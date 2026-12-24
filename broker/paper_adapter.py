@@ -196,6 +196,18 @@ class PaperAdapter(BrokerAdapter):
                 pos.last_price = price
                 pos.pnl = (price - pos.average_price) * pos.quantity
 
+    def restore_positions(self, positions):
+        """Restore simulated holdings without placing orders."""
+        if self._positions or self._orders:
+            raise RuntimeError("Restore requires an empty paper adapter")
+        restored = {}
+        for pos in positions:
+            if (not pos.order_id or pos.order_id in restored or pos.quantity <= 0
+                    or not math.isfinite(pos.average_price) or pos.average_price <= 0):
+                raise ValueError("Invalid restored holding")
+            restored[pos.order_id] = pos
+        self._positions = restored
+
     def reset(self):
         """Clear all positions and orders (e.g. start of new day)."""
         self._positions.clear()
