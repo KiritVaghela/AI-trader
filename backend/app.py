@@ -3297,6 +3297,19 @@ def api_broker_reconcile():
     return jsonify(order_manager.reconcile())
 
 
+@app.route("/api/broker/paper/status")
+def api_connected_paper_status():
+    connected_mode = os.getenv("CONNECTED_PAPER_ONLY") == "1" and os.getenv("OFFLINE_SANDBOX") != "1"
+    with order_manager._lock:
+        result = order_manager.to_dict()
+    result["connected_paper"] = connected_mode
+    result["entry_enabled"] = (connected_mode and os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") == "1"
+                               and os.getenv("TRADE_MODE") == "paper"
+                               and os.getenv("ORDER_CONFIRMATION") == "manual")
+    result["live_execution_enabled"] = False
+    return jsonify(result)
+
+
 @app.route("/api/broker/paper/enter", methods=["POST"])
 def api_connected_paper_enter():
     """Manual paper entry with server-side instrument and quote validation."""
