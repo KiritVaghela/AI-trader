@@ -2292,6 +2292,8 @@ def _ensure_collector():
 @app.route("/api/paper/enter", methods=["POST"])
 def api_paper_enter():
     """Enter a paper trade from a suggestion."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use central broker execution; legacy entry disabled in connected paper"}), 409
     body = request.get_json(force=True)
     trade_mode = body.get("mode", "test")
     positions = _get_mode_positions(trade_mode)
@@ -2409,6 +2411,8 @@ def api_paper_enter():
 @app.route("/api/paper/exit", methods=["POST"])
 def api_paper_exit():
     """Manually exit an open paper position."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use central broker execution; legacy exit disabled in connected paper"}), 409
     body = request.get_json(force=True)
     trade_mode = body.get("mode", "test")
     positions = _get_mode_positions(trade_mode)
@@ -2435,6 +2439,8 @@ def api_paper_exit():
 @app.route("/api/paper/positions")
 def api_paper_positions():
     """Return all paper positions with live P&L update for open ones."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use /api/broker/status for connected paper positions"}), 409
     positions = _get_mode_positions()
     current_price = state.get("last_price", 0)
 
@@ -3276,7 +3282,11 @@ def api_broker_reconcile():
 def api_broker_confirm_signal():
     """Confirm a pending signal (manual confirmation mode)."""
     body = request.get_json(force=True) if request.is_json else {}
-    index = body.get("index", 0)
+    index = body.get("index")
+    if type(index) is not int or index < 0:
+        return jsonify({"error": "Valid signal index required"}), 400
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Connected confirmations blocked until fresh quote validation"}), 409
     result = order_manager.confirm_signal(index)
     return jsonify(result)
 
@@ -3285,7 +3295,9 @@ def api_broker_confirm_signal():
 def api_broker_reject_signal():
     """Reject a pending signal (manual confirmation mode)."""
     body = request.get_json(force=True) if request.is_json else {}
-    index = body.get("index", 0)
+    index = body.get("index")
+    if type(index) is not int or index < 0:
+        return jsonify({"error": "Valid signal index required"}), 400
     result = order_manager.reject_signal(index)
     return jsonify(result)
 
@@ -3295,7 +3307,22 @@ def api_broker_exit():
     """Manually exit a specific position by order_id."""
     body = request.get_json(force=True) if request.is_json else {}
     order_id = body.get("order_id", "")
-    price = float(body.get("price", 0))
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
+        if pos is None:
+            return jsonify({"error": "Open position not found"}), 404
+        try:
+            from data.market_data_provider import create_market_data_provider
+            price = create_market_data_provider("kite").exit_quote(pos.symbol)
+        except Exception:
+            price = None
+        if price is None:
+            return jsonify({"error": "Fresh exit bid unavailable"}), 409
+    else:
+        try:
+            price = float(body.get("price", 0))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid price"}), 400
     if not order_id:
         return jsonify({"error": "order_id required"}), 400
     result = order_manager.exit_position(order_id, price=price, reason="MANUAL_EXIT")
