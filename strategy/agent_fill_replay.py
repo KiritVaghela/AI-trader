@@ -28,11 +28,18 @@ def backtest(frames,quantity,capital=50000,risk_fraction=.01,max_trades=5,max_da
     holding=None
     trades=[]
     last=None
+    seen=set()
+    last_exit=None
     net=0.
     for quote,candidate in frames:
         now=quote.timestamp
-        if now.tzinfo is None or (last is not None and now<=last):
+        if now.tzinfo is None or (last is not None and now<last):
             raise ValueError("Invalid replay ordering")
+        if now!=last:
+            seen.clear()
+        if quote.symbol in seen:
+            raise ValueError("Duplicate contract quote")
+        seen.add(quote.symbol)
         last=now
         from strategy.agent_coordinator import IST
         local_day=now.astimezone(IST).date()
@@ -56,8 +63,9 @@ def backtest(frames,quantity,capital=50000,risk_fraction=.01,max_trades=5,max_da
                 daily_net+=gross-cost
                 trades.append(dict(holding,exit=quote.bid,exit_time=now,reason=reason,gross=gross,cost=cost,net=gross-cost))
                 holding=None
+                last_exit=now
             continue
-        if count>=max_trades or daily_net<=max_daily_loss or not candidate or not entry_open(now) or quote.ask_qty<quantity:
+        if now==last_exit or count>=max_trades or daily_net<=max_daily_loss or not candidate or not entry_open(now) or quote.ask_qty<quantity:
             continue
         ts=datetime.fromisoformat(candidate["timestamp"])
         if ts.tzinfo is None or not 0<(now-ts).total_seconds()<=30 or candidate.get("contract")!=quote.symbol or candidate.get("candidate") not in ("BUY_CALL","BUY_PUT"):
