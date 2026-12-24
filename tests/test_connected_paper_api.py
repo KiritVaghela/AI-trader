@@ -116,3 +116,33 @@ def test_instrument_search_offline_blocked(api, monkeypatch):
     monkeypatch.setenv("OFFLINE_SANDBOX", "1")
     assert api[0].get("/api/broker/paper/instruments?q=NIFTY").status_code == 409
     api[2].assert_not_called()
+
+
+def test_read_only_quote_can_show_stale_price(api):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    symbol = "NFO:TESTCE"
+    stamp = datetime.now(ZoneInfo("Asia/Kolkata")) - timedelta(hours=2)
+    api[2].return_value.quotes.return_value = {symbol: {"last_price": 20.5, "timestamp": stamp}}
+    response = api[0].get("/api/broker/paper/quote?symbol=" + symbol)
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["last_price"] == 20.5
+    assert result["fresh"] is False
+    assert result["indicative_only"] is True
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_preview_reports_known_validation_error(api):
+    api[3].side_effect = ValueError("Outside normal market session")
+    response = api[0].post("/api/broker/paper/preview", json={"symbol":"NFO:TESTCE","lots":1})
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "Outside normal market session"
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_preview_hides_unrecognized_exception_details(api):
+    api[3].side_effect = ValueError("internal details")
+    response = api[0].post("/api/broker/paper/preview", json={"symbol":"NFO:TESTCE","lots":1})
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "Instrument, quote or risk validation failed"
