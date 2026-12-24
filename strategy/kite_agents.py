@@ -13,7 +13,7 @@ def stamp(value):
 
 INDEX_SPOTS={"NIFTY":"NSE:NIFTY 50","BANKNIFTY":"NSE:NIFTY BANK","FINNIFTY":"NSE:NIFTY FIN SERVICE","MIDCPNIFTY":"NSE:NIFTY MID SELECT","NIFTYNXT50":"NSE:NIFTY NEXT 50"}
 
-def observe(provider,clock=lambda:datetime.now(IST),underlying="NIFTY"):
+def observe(provider,clock=lambda:datetime.now(IST),underlying="NIFTY",stream_quotes=None):
     if not underlying.isascii() or not underlying.isalnum():
         raise ValueError("Invalid underlying")
     now=clock()
@@ -39,7 +39,7 @@ def observe(provider,clock=lambda:datetime.now(IST),underlying="NIFTY"):
     selected=set(strikes[max(0,atm-3):atm+4])
     instruments=[i for i in instruments if i["strike"] in selected]
     keys=["NFO:"+i["tradingsymbol"] for i in instruments]
-    quotes=provider.quotes(keys)
+    quotes=provider.quotes(keys) if stream_quotes is None else stream_quotes(keys)
     rows=[]
     for i,key in zip(instruments,keys):
         q=quotes[key]
