@@ -1,0 +1,92 @@
+"""HTTP contract tests; all market data and execution calls are mocked."""
+from unittest.mock import Mock
+import pytest
+
+
+@pytest.fixture
+def api(monkeypatch):
+    monkeypatch.setenv("TRADE_MODE", "paper")
+    monkeypatch.setenv("ORDER_CONFIRMATION", "manual")
+    monkeypatch.setenv("OFFLINE_SANDBOX", "1")
+    from backend import app as backend
+    monkeypatch.setenv("OFFLINE_SANDBOX", "0")
+    monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
+    monkeypatch.setenv("ENABLE_CONNECTED_PAPER_ENTRY", "1")
+    manager = Mock()
+    manager.replay_connected_entry.return_value = None
+    manager.enter_connected_paper.return_value = {
+        "action": "executed", "order_id": "PAPER-test"}
+    provider = Mock()
+    factory = Mock(return_value=provider)
+    prepare = Mock(return_value={"symbol": "NFO:TESTCE", "quantity": 65})
+    monkeypatch.setattr(backend, "order_manager", manager)
+    monkeypatch.setattr("data.market_data_provider.create_market_data_provider", factory)
+    monkeypatch.setattr("broker.paper_entry.prepare_entry", prepare)
+    return backend.app.test_client(), manager, factory, prepare
+
+
+def post(api, body=None, key="request-1"):
+    return api[0].post("/api/broker/paper/enter",
+                       json={"symbol": "NFO:TESTCE", "lots": 1} if body is None else body,
+                       headers={"Idempotency-Key": key})
+
+
+@pytest.mark.parametrize("name,value", [
+    ("OFFLINE_SANDBOX", "1"), ("CONNECTED_PAPER_ONLY", "0"),
+    ("TRADE_MODE", "zerodha"), ("ORDER_CONFIRMATION", "auto"),
+    ("ENABLE_CONNECTED_PAPER_ENTRY", "0")])
+def test_safety_gates(api, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    assert post(api).status_code == 409
+    api[2].assert_not_called()
+    api[1].enter_connected_paper.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [
+    [], {"symbol": "NFO:TESTCE", "lots": True},
+    {"symbol": "NFO:TESTCE", "lots": 0},
+    {"symbol": "NSE:TEST", "lots": 1},
+    {"symbol": "NFO:TESTCE", "lots": 1, "price": 1}])
+def test_invalid_body(api, body):
+    assert post(api, body).status_code == 400
+    api[2].assert_not_called()
+
+
+def test_missing_key(api):
+    assert post(api, key="").status_code == 400
+    api[2].assert_not_called()
+
+
+@pytest.mark.parametrize("action,status", [("duplicate", 200), ("rejected", 409), ("uncertain", 503)])
+def test_replay_without_quote(api, action, status):
+    api[1].replay_connected_entry.return_value = {"action": action}
+    assert post(api).status_code == status
+    api[2].assert_not_called()
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_entry_uses_server_prepared_signal(api):
+    assert post(api).status_code == 201
+    api[2].assert_called_once_with("kite")
+    api[1].enter_connected_paper.assert_called_once_with(
+        {"symbol": "NFO:TESTCE", "quantity": 65,
+         "api_intent": {"symbol": "NFO:TESTCE", "lots": 1}},
+        request_id="request-1")
+
+
+def test_invalid_quote(api):
+    api[3].side_effect = ValueError("stale quote")
+    assert post(api).status_code == 422
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_provider_failure(api):
+    api[2].side_effect = RuntimeError("unavailable")
+    assert post(api).status_code == 503
+    api[1].enter_connected_paper.assert_not_called()
+
+
+@pytest.mark.parametrize("action,status", [("duplicate", 200), ("rejected", 409), ("uncertain", 503)])
+def test_execution_status(api, action, status):
+    api[1].enter_connected_paper.return_value = {"action": action}
+    assert post(api).status_code == status
