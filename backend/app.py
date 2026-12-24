@@ -431,6 +431,14 @@ def initialize():
     def _startup_backfill():
         if os.getenv("OFFLINE_SANDBOX") == "1":
             return
+        if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+            # Kite candle recovery is isolated from the legacy tick backfill.
+            from data.kite_backfill import backfill_current_session
+            try:
+                backfill_current_session()
+            except Exception as exc:
+                logger.warning("Kite startup backfill failed: %s", type(exc).__name__)
+            return
         try:
             if not _is_market_hours():
                 return
@@ -621,6 +629,8 @@ def _backfill_ticks_if_stale():
     appear that fast.
     """
     global _last_tick_backfill_run
+    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        return  # Kite cannot recover historical ticks.
     if os.getenv("OFFLINE_SANDBOX") == "1":
         return
     if not _is_market_hours():
@@ -1340,6 +1350,8 @@ def _run_end_of_day():
     2. Incremental model retrain with last 2 days of data
     """
     global _eod_done_date
+    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        return  # Keep legacy model retraining disabled until validation.
     if os.getenv("OFFLINE_SANDBOX") == "1":
         return
     import subprocess as sp
