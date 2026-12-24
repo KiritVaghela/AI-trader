@@ -34,9 +34,10 @@ def frames(records,underlying,quantity):
             if q["symbol"] in seen:
                 continue
             seen.add(q["symbol"])
-            candidate=previous if previous and q["symbol"]==previous.get("contract") else None
+            candidate=previous if not report.get("holding_only") and previous and q["symbol"]==previous.get("contract") else None
             yield Quote(ts,q["symbol"],q["bid"],q["ask"],q["bid_qty"],q["ask_qty"]),candidate
-        previous=report
+        if not report.get("holding_only"):
+            previous=report
 
 def load(path):
     with open(path,encoding="utf-8") as f:
