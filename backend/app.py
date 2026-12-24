@@ -835,25 +835,46 @@ _kite_last_recovery = 0.0
 
 _agent_stream_provider = None
 _agent_stream_day = None
-from strategy.agent_stream import TickTrigger
+from strategy.agent_stream import TickTrigger, QuoteCache
 _agent_tick_trigger = TickTrigger()
+_agent_quote_cache = QuoteCache()
 
 def _agent_stream_ready(now,names,held_symbols=()):
     global _agent_stream_provider, _agent_stream_day
     from strategy.kite_agents import INDEX_SPOTS
     from data.market_data_provider import create_market_data_provider
     if _agent_stream_provider is not None and (_agent_stream_day != now.date() or not _agent_stream_provider.is_ws_connected):
+        _agent_quote_cache.reset()
         _agent_stream_provider.disconnect()
         _agent_stream_provider = None
     if _agent_stream_provider is None:
         provider = create_market_data_provider("kite")
-        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),_agent_tick_trigger.on_tick)
+        generation = _agent_quote_cache.reset()
+        def on_tick(tick):
+            _agent_quote_cache.put(generation,tick)
+            _agent_tick_trigger.on_tick(tick)
+        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),on_tick)
         _agent_stream_provider = provider
         _agent_stream_day = now.date()
     missing=set(held_symbols)-set(_agent_stream_provider._stream_mapping.values())
     if missing:
         _agent_stream_provider.add_stream_symbols(sorted(missing))
     return _agent_tick_trigger.consume()
+
+def _stream_option_quotes(keys):
+    from strategy.agent_coordinator import IST
+    provider = _agent_stream_provider
+    if provider is None or not provider.is_ws_connected:
+        raise LookupError("Stream disconnected")
+    missing=set(keys)-set(provider._stream_mapping.values())
+    if missing:
+        provider.add_stream_symbols(sorted(missing))
+    rows=_agent_quote_cache.read(keys,datetime.now(IST))
+    if not provider.is_ws_connected:
+        raise LookupError("Stream disconnected")
+    return {s:{"timestamp":r["timestamp"],"oi":r["oi"],"volume":r["total_volume"],
+               "depth":{"buy":[{"price":r["bid_price"],"quantity":r["bid_qty"]}],
+                        "sell":[{"price":r["ask_price"],"quantity":r["ask_qty"]}]}} for s,r in rows.items()}
 
 def _scan_kite_observation():
     """Read-only scanner preview; never generates executable signals."""
@@ -887,7 +908,7 @@ def _scan_kite_observation():
             if os.getenv("ENABLE_AGENT_STREAM") == "1" and not _agent_stream_ready(now,names,[p['symbol'] for p in holdings]):
                 return
             for name in names:
-                report = observe(provider, underlying=name.strip().upper())
+                report = observe(provider, underlying=name.strip().upper(), stream_quotes=_stream_option_quotes if os.getenv('ENABLE_AGENT_STREAM') == '1' else None)
                 audit_id = audit.append({"event":"observation","report":report})
                 report.pop("snapshot",None)
                 report["audit_id"] = audit_id
