@@ -1,0 +1,15 @@
+.git
+.env*
+**/.env*
+.venv*
+venv
+**/__pycache__
+**/*.pyc
+dashboard
+logs
+models/saved
+**/*.pkl
+data/historical
+TD_API_Documents
+backtest_results
+.DS_Store
