@@ -2169,6 +2169,8 @@ def _kill_stalled_collector():
 def _ensure_collector():
     """Auto-start collect_ticks.py if it's market hours and not delivering fresh prices."""
     global _collector_process
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     import subprocess
 
     now = datetime.now()
