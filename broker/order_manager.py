@@ -76,7 +76,11 @@ class OrderManager:
 
     def __init__(self):
         self._mode = os.getenv("TRADE_MODE", "paper").lower()
+        if os.getenv("OFFLINE_SANDBOX") == "1" and self._mode != "paper":
+            raise RuntimeError("Offline sandbox requires paper execution")
         self._max_daily_loss = float(os.getenv("MAX_DAILY_LOSS", "-5000"))
+        if not float("-inf") < self._max_daily_loss < 0:
+            raise ValueError("MAX_DAILY_LOSS must be a finite negative INR amount")
         self._max_concurrent = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
         self._confirmation_mode = os.getenv("ORDER_CONFIRMATION", "auto").lower()
 
