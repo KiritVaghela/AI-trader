@@ -3576,6 +3576,7 @@ def api_connected_paper_status():
     result["entry_enabled"] = (connected_mode and os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") == "1"
                                and os.getenv("TRADE_MODE") == "paper"
                                and os.getenv("ORDER_CONFIRMATION") == "manual")
+    result["spread_entry_enabled"] = result["entry_enabled"] and all(os.getenv(k)=="1" for k in ("ENABLE_AGENT_OBSERVATION","ENABLE_AGENT_PAPER_ENTRY","ENABLE_AGENT_SPREAD_ENTRY"))
     result["live_execution_enabled"] = False
     result["agent_report"] = state.get("agent_report") if connected_mode else None
     result["agent_reports"] = state.get("agent_reports",[]) if connected_mode else []
@@ -3677,6 +3678,16 @@ def api_broker_exit():
         from zoneinfo import ZoneInfo
         if os.getenv("OFFLINE_SANDBOX") == "1" or not market_open(datetime.now(ZoneInfo("Asia/Kolkata"))):
             return jsonify({"error": "Outside configured exit session; position retained"}), 409
+        with order_manager._lock:
+            group = next((g for g in order_manager.to_dict()["open_spreads"] if g["order_id"]==order_id),None)
+        if group is not None:
+            try:
+                from data.market_data_provider import create_market_data_provider
+                from strategy.spread_monitor import fetch_legs
+                short,long=fetch_legs(create_market_data_provider("kite"),[l["symbol"] for l in group["legs"]])
+                return jsonify(order_manager.exit_spread(order_id,short,long,"MANUAL_EXIT"))
+            except Exception:
+                return jsonify({"error":"Fresh two-leg exit evidence unavailable; spread retained"}),409
         pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
         if pos is None:
             return jsonify({"error": "Open position not found"}), 404
