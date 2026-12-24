@@ -3302,7 +3302,10 @@ def api_connected_paper_enter():
     """Manual paper entry with server-side instrument and quote validation."""
     if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
         return jsonify({"error": "Connected paper mode required"}), 409
-    # Keep execution disabled until position monitoring and recovery are integrated.
+    request_id = request.headers.get("Idempotency-Key", "")
+    if not 1 <= len(request_id) <= 128 or not request_id.isascii() or not request_id.isprintable() or request_id.strip() != request_id:
+        return jsonify({"error": "Valid Idempotency-Key header required"}), 400
+    # Keep execution disabled until transactional fills and recovery are validated.
     return jsonify({"error": "Paper entry pending position lifecycle validation"}), 409
 
 
