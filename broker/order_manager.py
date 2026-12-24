@@ -721,6 +721,8 @@ class OrderManager:
             if self._persistence_failed:
                 return {"halted": True, "reason": "Persistent state failure"}
             self.reset_daily()
+            if self._persistence_failed:
+                return {"halted": True, "reason": "Persistent state failure"}
             if self._emergency and self.open_positions:
                 return {"halted": True, "reason": "Emergency exits pending"}
             if self._daily_pnl <= self._max_daily_loss:
