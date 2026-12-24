@@ -682,7 +682,7 @@ class OrderManager:
 
                 if self._emergency:
                     self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH", quote_timestamp=quote_timestamp)
-                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and exit_due(datetime.now(ZoneInfo("Asia/Kolkata"))):
+                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and (exit_due(datetime.now(ZoneInfo("Asia/Kolkata"))) or self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()):
                     self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT", quote_timestamp=quote_timestamp)
                 elif current_price <= pos.sl_price:
                     self.exit_position(pos.order_id, price=current_price, reason="SL_HIT", quote_timestamp=quote_timestamp)
