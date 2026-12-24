@@ -2,6 +2,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import math
+from broker.session_calendar import entry_open
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -9,7 +10,7 @@ IST = ZoneInfo("Asia/Kolkata")
 def prepare_entry(provider, symbol, lots, capital, risk_fraction, now=None):
     fixed_clock = now is not None
     now = now or datetime.now(IST)
-    if now.weekday() >= 5 or not 555 <= now.hour * 60 + now.minute < 930:
+    if not entry_open(now):
         raise ValueError("Outside normal market session")
     if type(lots) is not int or lots <= 0:
         raise ValueError("Positive integer lots required")
