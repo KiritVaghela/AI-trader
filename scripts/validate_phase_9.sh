@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# No broker credentials or connected deployment required.
+export ENABLE_CONNECTED_PAPER_ENTRY=0
+docker compose -f compose.yaml config --quiet
+# Supply dummy credentials only to render the override, never start it.
+KITE_API_KEY=validation-only KITE_ACCESS_TOKEN=validation-only \
+  docker compose -f compose.yaml -f compose.paper.yaml config --format json | python3 -c '
+import json,sys
+c=json.load(sys.stdin)
+vols=c["services"]["db"]["volumes"]
+assert any(v.get("source")=="connected_paper_db_data" and v.get("target")=="/var/lib/postgresql/data" for v in vols)
+assert not any(v.get("source")=="db_data" for v in vols)
+assert c["services"]["backend"]["environment"]["ENABLE_CONNECTED_PAPER_ENTRY"]=="0"
+print("Connected configuration isolation: PASS")
+'
+docker compose -f compose.yaml build backend dashboard
+docker run --rm --network none --entrypoint sh \
+  -e OFFLINE_SANDBOX=1 -e TRADE_MODE=paper -e CONNECTED_PAPER_ONLY=0 \
+  ai-trader-backend -c 'python -m pytest tests/test_execution_safety.py tests/test_kite_market_data.py tests/test_paper_recovery.py tests/test_connected_paper_api.py tests/test_session_calendar.py -v'
