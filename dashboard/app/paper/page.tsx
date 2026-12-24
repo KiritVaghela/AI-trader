@@ -173,7 +173,8 @@ export default function PaperPage() {
         <button className={btn} disabled={!control || !valid || loadingQuote || !!pending} onClick={()=>void viewQuote()}>View last price</button>
         <button className={btn} disabled={!control || !valid || loadingQuote || !!pending} onClick={()=>void previewOrder()}>Preview quote</button>
         <button className={btn} disabled={!ready || !valid || busy || !!pending || loadingQuote || !preview} onClick={enter}>Paper BUY</button>
-        {pending && <button className={btn} disabled={!control || !status?.entry_enabled} onClick={()=>void command("/api/broker/paper/enter",{symbol:pending.symbol,lots:pending.lots},pending)}>Retry same request</button>}
+        {pending && <button className={btn} disabled={!control} onClick={()=>void command("/api/broker/paper/request-status",{symbol:pending.symbol,lots:pending.lots},pending)}>Check request status</button>}
+        {pending && <button className={btn} disabled={!control || !status?.entry_enabled} onClick={()=>{if(window.confirm("Retry this exact request? If not previously committed, it may create a simulated trade.")) void command("/api/broker/paper/enter",{symbol:pending.symbol,lots:pending.lots},pending);}}>Retry same request</button>}
       </div>
       {quote && quote.symbol===symbol && <div className="border border-slate-700 p-3 rounded"><p>Last traded price: ₹{money(quote.last_price)} — indicative only</p><p>Exchange timestamp: {quote.timestamp ?? "Unknown"}</p><p>{quote.fresh ? "Fresh at retrieval" : "Stale or unknown freshness"} · {quote.session_window ? "Within configured entry window (calendar not verified)" : "Outside configured entry window"}</p></div>}
       {status?.connected_paper && !status.entry_enabled && <p className="text-amber-400">Paper entry disabled by deployment configuration.</p>}
