@@ -133,6 +133,19 @@ Total approximately 557 MiB; CPU readings summed to 0.11% at that instant. Not a
 
 ## 10. Daily operation
 
+Unified lifecycle commands (from repository root):
+
+```bash
+bash platform.sh start
+bash platform.sh stop
+bash platform.sh restart
+bash platform.sh status
+bash platform.sh logs
+bash platform.sh test
+```
+
+The script checks Docker and Compose configuration, preserves volumes and prints endpoints on start. Run test after startup to verify readiness. Ctrl+C exits log following without stopping services. Equivalent manual commands follow.
+
 ```bash
 cd ~/AI-trader
 docker compose --env-file .env.docker up -d
