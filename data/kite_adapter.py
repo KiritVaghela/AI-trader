@@ -102,7 +102,7 @@ class KiteMarketDataAdapter:
         return frame.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
 
 
-    def stream(self, symbols, callback):
+    def stream(self, symbols, callback, on_reset=None):
         """Start a read-only stream for explicitly resolved instruments.
 
         Naive KiteTicker timestamps follow the process timezone; convert
@@ -129,6 +129,8 @@ class KiteMarketDataAdapter:
         self._ws_connected = False
 
         def on_connect(ws, response):
+            if on_reset is not None:
+                on_reset()
             previous_volume.clear()
             tokens = list(mapping)
             ws.subscribe(tokens)
@@ -138,6 +140,8 @@ class KiteMarketDataAdapter:
 
         def on_close(ws, code, reason):
             self._ws_connected = False
+            if on_reset is not None:
+                on_reset()
 
         def on_ticks(ws, ticks):
             for tick in ticks:

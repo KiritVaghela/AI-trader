@@ -32,6 +32,12 @@ class PaperStateStore:
     def save(self, revision, payload):
         encoded = json.dumps(payload, allow_nan=False)
         with self.engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(711011)"))
+            exists = conn.execute(text("SELECT to_regclass('experimental_paper_spreads')")).scalar_one()
+            if exists is not None:
+                count = conn.execute(text("SELECT count(*) FROM experimental_paper_spreads WHERE status='OPEN'")).scalar_one()
+                if count:
+                    raise RuntimeError("Experimental spread exposure blocks connected portfolio writes")
             if revision == 0:
                 result = conn.execute(text("""
                     INSERT INTO connected_paper_state(state_id, revision, payload)

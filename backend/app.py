@@ -833,6 +833,52 @@ def _backfill_candles_if_stale():
 _kite_last_recovery = 0.0
 
 
+_agent_stream_provider = None
+_agent_stream_day = None
+from strategy.agent_stream import TickTrigger, QuoteCache
+_agent_tick_trigger = TickTrigger()
+_agent_quote_cache = QuoteCache()
+
+def _agent_stream_ready(now,names,held_symbols=()):
+    global _agent_stream_provider, _agent_stream_day
+    from strategy.kite_agents import INDEX_SPOTS
+    from data.market_data_provider import create_market_data_provider
+    if _agent_stream_provider is not None and (_agent_stream_day != now.date() or not _agent_stream_provider.is_ws_connected):
+        _agent_quote_cache.reset()
+        _agent_stream_provider.disconnect()
+        _agent_stream_provider = None
+    if _agent_stream_provider is None:
+        provider = create_market_data_provider("kite")
+        generation = _agent_quote_cache.reset()
+        def on_reset():
+            nonlocal generation
+            generation = _agent_quote_cache.reset()
+        def on_tick(tick):
+            _agent_quote_cache.put(generation,tick)
+            _agent_tick_trigger.on_tick(tick)
+        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),on_tick,on_reset=on_reset)
+        _agent_stream_provider = provider
+        _agent_stream_day = now.date()
+    missing=set(held_symbols)-set(_agent_stream_provider._stream_mapping.values())
+    if missing:
+        _agent_stream_provider.add_stream_symbols(sorted(missing))
+    return _agent_tick_trigger.consume()
+
+def _stream_option_quotes(keys):
+    from strategy.agent_coordinator import IST
+    provider = _agent_stream_provider
+    if provider is None or not provider.is_ws_connected:
+        raise LookupError("Stream disconnected")
+    missing=set(keys)-set(provider._stream_mapping.values())
+    if missing:
+        provider.add_stream_symbols(sorted(missing))
+    rows=_agent_quote_cache.read(keys,datetime.now(IST))
+    if not provider.is_ws_connected:
+        raise LookupError("Stream disconnected")
+    return {s:{"timestamp":r["timestamp"],"oi":r["oi"],"volume":r["total_volume"],
+               "depth":{"buy":[{"price":r["bid_price"],"quantity":r["bid_qty"]}],
+                        "sell":[{"price":r["ask_price"],"quantity":r["ask_qty"]}]}} for s,r in rows.items()}
+
 def _scan_kite_observation():
     """Read-only scanner preview; never generates executable signals."""
     global _kite_last_recovery
@@ -843,8 +889,43 @@ def _scan_kite_observation():
     state["regime"] = "UNKNOWN"
     state["status"] = "idle"
     state["last_price"] = 0
+    state["agent_reports"] = []
+    state["agent_report"] = {"action":"NO_TRADE","reason":"Outside session or agent observation disabled","execution_enabled":False}
     if not market_open(now):
         return
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1" and os.getenv("ENABLE_AGENT_OBSERVATION") == "1":
+        try:
+            from strategy.kite_agents import observe
+            from data.market_data_provider import create_market_data_provider
+            from database.agent_audit import AgentAudit
+            audit = AgentAudit()
+            audit.initialize()
+            provider = create_market_data_provider("kite")
+            from strategy.holding_quotes import capture
+            with order_manager._lock:
+                portfolio = order_manager.to_dict()
+                holdings = portfolio["open_positions"] + [leg for group in portfolio.get("open_spreads",[]) for leg in group["legs"]]
+            for holding_report in capture(provider, holdings):
+                audit.append({"event":"observation","report":holding_report})
+            reports = []
+            names = list(dict.fromkeys(n.strip().upper() for n in os.getenv("AGENT_UNDERLYINGS","NIFTY").split(",") if n.strip()))[:5]
+            if os.getenv("ENABLE_AGENT_STREAM") == "1" and not _agent_stream_ready(now,names,[p['symbol'] for p in holdings]):
+                return
+            for name in names:
+                report = observe(provider, underlying=name.strip().upper(), stream_quotes=_stream_option_quotes if os.getenv('ENABLE_AGENT_STREAM') == '1' else None)
+                audit_id = audit.append({"event":"observation","report":report})
+                report.pop("snapshot",None)
+                report["audit_id"] = audit_id
+                if os.getenv("ENABLE_AGENT_PAPER_ENTRY") == "1":
+                    from strategy.agent_pipeline import execute_candidate
+                    report["paper_execution"] = execute_candidate(provider, order_manager, report)
+                    audit.append({"event":"execution","observation_id":audit_id,"result":report["paper_execution"]})
+                reports.append(report)
+            state["agent_report"] = reports[0] if reports else None
+            state["agent_reports"] = reports
+        except Exception as exc:
+            logger.warning("Agent observation unavailable: %s", type(exc).__name__)
+            state["agent_report"] = {"action":"NO_TRADE","reason":"Market evidence unavailable","execution_enabled":False}
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     end = now.replace(second=0, microsecond=0)
     if clock.monotonic() - _kite_last_recovery >= 300:
@@ -2092,6 +2173,19 @@ def _tick_monitor_loop():
 
             if os.getenv("CONNECTED_PAPER_ONLY") == "1":
                 if market_open(now):
+                    for group in order_manager.to_dict().get("open_spreads",[]):
+                        key="spread:"+group["order_id"]
+                        if time.monotonic()-_tick_monitor_rest_ts.get(key,-100)<5:
+                            continue
+                        _tick_monitor_rest_ts[key]=time.monotonic()
+                        try:
+                            if kite_provider is None:
+                                from data.market_data_provider import create_market_data_provider
+                                kite_provider=create_market_data_provider("kite")
+                            from strategy.spread_monitor import monitor
+                            monitor(kite_provider,order_manager,group,now)
+                        except Exception as exc:
+                            logger.warning("Spread exit evidence unavailable: %s",type(exc).__name__)
                     for managed in order_manager.open_positions:
                         key = "managed:" + managed.symbol
                         if time.monotonic() - _tick_monitor_rest_ts.get(key, -100) < 5:
@@ -3482,7 +3576,10 @@ def api_connected_paper_status():
     result["entry_enabled"] = (connected_mode and os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") == "1"
                                and os.getenv("TRADE_MODE") == "paper"
                                and os.getenv("ORDER_CONFIRMATION") == "manual")
+    result["spread_entry_enabled"] = result["entry_enabled"] and all(os.getenv(k)=="1" for k in ("ENABLE_AGENT_OBSERVATION","ENABLE_AGENT_PAPER_ENTRY","ENABLE_AGENT_SPREAD_ENTRY"))
     result["live_execution_enabled"] = False
+    result["agent_report"] = state.get("agent_report") if connected_mode else None
+    result["agent_reports"] = state.get("agent_reports",[]) if connected_mode else []
     return jsonify(result)
 
 
@@ -3581,6 +3678,17 @@ def api_broker_exit():
         from zoneinfo import ZoneInfo
         if os.getenv("OFFLINE_SANDBOX") == "1" or not market_open(datetime.now(ZoneInfo("Asia/Kolkata"))):
             return jsonify({"error": "Outside configured exit session; position retained"}), 409
+        with order_manager._lock:
+            group = next((g for g in order_manager.to_dict()["open_spreads"] if g["order_id"]==order_id),None)
+        if group is not None:
+            try:
+                from data.market_data_provider import create_market_data_provider
+                from strategy.spread_monitor import fetch_legs
+                short,long=fetch_legs(create_market_data_provider("kite"),[l["symbol"] for l in group["legs"]])
+                result = order_manager.exit_spread(order_id,short,long,"MANUAL_EXIT")
+                return jsonify(result), {"executed":200,"duplicate":200,"rejected":409,"uncertain":503}.get(result.get("action"),503)
+            except Exception:
+                return jsonify({"error":"Fresh two-leg exit evidence unavailable; spread retained"}),409
         pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
         if pos is None:
             return jsonify({"error": "Open position not found"}), 404

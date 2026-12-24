@@ -31,3 +31,4 @@ torch>=2.0
 
 # Logging / Utils
 colorama>=0.4
+psycopg[binary]>=3.2,<4
