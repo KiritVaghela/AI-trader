@@ -46,7 +46,41 @@ from utils.logger import get_logger
 logger = get_logger("dashboard")
 
 app = Flask(__name__)
-CORS(app)  # Allow Next.js dev server on :3000
+# Local dashboard origins only; never trust arbitrary browser origins.
+_LOCAL_ORIGINS = {"http://localhost:3000", "http://127.0.0.1:3000",
+                  "http://localhost:5050", "http://127.0.0.1:5050"}
+CORS(app, origins=sorted(_LOCAL_ORIGINS))
+_broker_rate_lock = threading.Lock()
+_broker_rate_buckets = {}
+
+@app.before_request
+def protect_connected_broker_api():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or not request.path.startswith("/api/broker/"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin and origin not in _LOCAL_ORIGINS:
+        return jsonify({"error": "Untrusted browser origin"}), 403
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"error": "Cross-site broker request blocked"}), 403
+    if request.method == "POST" and not request.is_json:
+        return jsonify({"error": "JSON content type required"}), 415
+    # Global per-process budgets deliberately avoid trusting forwarded IP headers.
+    # Emergency exit and kill are exempt from throttling.
+    if request.path in ("/api/broker/exit", "/api/broker/kill") or request.method == "OPTIONS":
+        return None
+    limits = {"/api/broker/paper/instruments": 12, "/api/broker/paper/spot": 30,
+              "/api/broker/paper/quote": 30, "/api/broker/paper/preview": 20,
+              "/api/broker/paper/enter": 12}
+    if request.path not in limits:
+        return None
+    now = time.monotonic()
+    with _broker_rate_lock:
+        bucket = [t for t in _broker_rate_buckets.get(request.path, []) if now - t < 60]
+        if len(bucket) >= limits[request.path]:
+            return jsonify({"error": "Broker API rate limit exceeded"}), 429, {"Retry-After": "60"}
+        bucket.append(now)
+        _broker_rate_buckets[request.path] = bucket
+    return None
 
 # ── Global State ──────────────────────────────────────────────────────────────
 scanner_enabled = True      # Start/stop toggle for the background scanner
