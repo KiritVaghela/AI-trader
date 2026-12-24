@@ -15,6 +15,7 @@ services:
       TRUEDATA_USER: ""
       TRUEDATA_PASSWORD: ""
       TZ: Asia/Kolkata
+      CONNECTED_PAPER_ONLY: "1"
     networks: [offline, market_egress]
 networks:
   market_egress: {}
