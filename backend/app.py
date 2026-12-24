@@ -3278,6 +3278,15 @@ def api_broker_reconcile():
     return jsonify(order_manager.reconcile())
 
 
+@app.route("/api/broker/paper/enter", methods=["POST"])
+def api_connected_paper_enter():
+    """Manual paper entry with server-side instrument and quote validation."""
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper mode required"}), 409
+    # Keep execution disabled until position monitoring and recovery are integrated.
+    return jsonify({"error": "Paper entry pending position lifecycle validation"}), 409
+
+
 @app.route("/api/broker/confirm", methods=["POST"])
 def api_broker_confirm_signal():
     """Confirm a pending signal (manual confirmation mode)."""
