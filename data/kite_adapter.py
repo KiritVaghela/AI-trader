@@ -228,7 +228,7 @@ class KiteMarketDataAdapter:
         self._ticker.set_mode(self._ticker.MODE_FULL, list(additions))
 
 
-    def exit_quote(self, symbol, max_age=30, quantity=1):
+    def exit_quote(self, symbol, max_age=30, quantity=1, with_timestamp=False):
         """Return a fresh executable-side bid, or None; never use stale LTP."""
         now = datetime.now(IST)
         token = self.resolve_token(symbol, now)
@@ -239,10 +239,10 @@ class KiteMarketDataAdapter:
         key = f"{exchange}:{matches[0]['tradingsymbol']}"
         quote = self.quotes([key]).get(key, {})
         stamp = quote.get("timestamp")
-        if not isinstance(stamp, datetime) or not 0 <= (now - _ist(stamp)).total_seconds() <= max_age:
+        if not isinstance(stamp, datetime) or not 0 <= (datetime.now(IST) - _ist(stamp)).total_seconds() <= max_age:
             return None
         bids = (quote.get("depth") or {}).get("buy") or []
         if not bids or bids[0].get("quantity", 0) < quantity:
             return None
         price = float(bids[0].get("price", 0))
-        return price if 0 < price < float("inf") else None
+        return ({"price": price, "timestamp": _ist(stamp).isoformat()} if with_timestamp else price) if 0 < price < float("inf") else None
