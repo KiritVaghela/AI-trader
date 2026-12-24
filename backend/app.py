@@ -794,14 +794,54 @@ def _backfill_candles_if_stale():
         logger.warning(f"Backfill check failed: {e}")
 
 
+_kite_last_recovery = 0.0
+
+
+def _scan_kite_observation():
+    """Read-only scanner preview; never generates executable signals."""
+    global _kite_last_recovery
+    import time as clock
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    state["trade_suggestions"] = []
+    state["regime"] = "UNKNOWN"
+    state["status"] = "idle"
+    state["last_price"] = 0
+    if now.weekday() >= 5 or not (555 <= now.hour * 60 + now.minute < 930):
+        return
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    end = now.replace(second=0, microsecond=0)
+    if clock.monotonic() - _kite_last_recovery >= 300:
+        _kite_last_recovery = clock.monotonic()
+        try:
+            from data.kite_backfill import backfill_current_session
+            backfill_current_session(now)
+        except Exception as exc:
+            logger.warning("Kite recovery failed: %s", type(exc).__name__)
+    df = read_sql(
+        "SELECT timestamp, symbol, open, high, low, close, volume, vwap, oi "
+        "FROM minute_candles WHERE symbol = 'NIFTY-I' "
+        "AND timestamp >= :start AND timestamp < :end ORDER BY timestamp DESC LIMIT 300",
+        {"start": start, "end": end},
+    )
+    if df.empty:
+        return
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    age = (pd.Timestamp(now) - pd.to_datetime(df.iloc[-1]["timestamp"], utc=True)).total_seconds()
+    if not 0 <= age <= 180:
+        return
+    state["last_price"] = float(df.iloc[-1]["close"])
+    state["last_scan"] = now.strftime("%H:%M:%S")
+    state["scan_count"] += 1
+    # Regime/model inference remains gated until data provenance, volume,
+    # VWAP and feature parity are validated. No auto-entry in this path.
+
+
 def scan_market():
     """Run one scan cycle — compute features, check signals, score trades."""
     global state
-    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
-        # Collector integration is experimental; do not generate signals from
-        # an unvalidated mixture of Kite and legacy TrueData features.
-        state["trade_suggestions"] = []
-        state["status"] = "idle"
+    if os.getenv("OFFLINE_SANDBOX") != "1" and os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        _scan_kite_observation()
         return
     if os.getenv("OFFLINE_SANDBOX") == "1":
         state["trade_suggestions"] = []
