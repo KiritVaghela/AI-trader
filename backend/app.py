@@ -3314,9 +3314,9 @@ def api_connected_paper_instruments():
                  "side": i["instrument_type"], "lot_size": int(i["lot_size"])}
                 for i in provider.instruments("NFO")
                 if i["instrument_type"] in ("CE", "PE") and i["expiry"] >= today
-                and query in ("NFO:" + i["tradingsymbol"]).upper()]
+                and (query == i["name"].upper() or query == ("NFO:" + i["tradingsymbol"]).upper())]
         rows.sort(key=lambda i: (i["expiry"], i["underlying"], i["strike"], i["side"]))
-        return jsonify({"instruments": rows[:100], "truncated": len(rows) > 100})
+        return jsonify({"instruments": rows, "truncated": False})
     except Exception as exc:
         logger.warning("Instrument search failed: %s", type(exc).__name__)
         return jsonify({"error": "Instrument master unavailable"}), 503
