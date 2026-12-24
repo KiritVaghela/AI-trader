@@ -3482,6 +3482,25 @@ def api_connected_paper_status():
     return jsonify(result)
 
 
+@app.route("/api/broker/paper/request-status", methods=["POST"])
+def api_connected_paper_request_status():
+    """Read-only lookup; absence is not proof that an in-flight request failed."""
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    key = request.headers.get("Idempotency-Key", "")
+    body = request.get_json(silent=True)
+    if (not 1 <= len(key) <= 128 or not key.isascii() or not key.isprintable()
+            or key.strip() != key or not isinstance(body, dict) or set(body) != {"symbol", "lots"}):
+        return jsonify({"error": "Invalid request identity"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Invalid request intent"}), 400
+    result = order_manager.replay_connected_entry(key, symbol, lots)
+    if result is None:
+        return jsonify({"action": "not_found", "reason": "No committed entry found; original request may still be in flight"})
+    return jsonify(result), {"duplicate": 200, "rejected": 409}.get(result["action"], 503)
+
+
 @app.route("/api/broker/paper/enter", methods=["POST"])
 def api_connected_paper_enter():
     """Manual paper entry with server-side instrument and quote validation."""
