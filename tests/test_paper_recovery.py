@@ -25,6 +25,7 @@ class MemoryStore:
 
 @pytest.fixture
 def setup(monkeypatch, request):
+    monkeypatch.setenv("OFFLINE_SANDBOX", "1")
     monkeypatch.setenv("TRADE_MODE", "paper")
     monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
     monkeypatch.setenv("INITIAL_CAPITAL", "50000")
@@ -159,3 +160,25 @@ def test_api_replay_fails_closed_on_persistence_failure(setup):
     prepared = dict(signal(), api_intent={"symbol": "NFO:TESTCE", "lots": 1})
     assert manager.enter_connected_paper(prepared, request_id="failed-api")["action"] == "uncertain"
     assert manager.replay_connected_entry("failed-api", "NFO:TESTCE", 1)["action"] == "uncertain"
+
+
+@pytest.mark.parametrize("stamp", [None, "2026-12-23T10:59:29+05:30",
+                                  "2026-12-23T11:00:01+05:30",
+                                  "2026-12-23T11:00:00"])
+def test_connected_entry_rejects_invalid_quote_timestamp(setup, monkeypatch, stamp):
+    manager, store = setup
+    monkeypatch.setenv("OFFLINE_SANDBOX", "0")
+    result = manager.enter_connected_paper(dict(signal(), quote_timestamp=stamp),
+                                           request_id="stale")
+    assert result["action"] == "rejected"
+    assert not manager.open_positions
+    assert manager.trade_count == 0
+
+
+def test_connected_entry_accepts_fresh_quote_timestamp(setup, monkeypatch):
+    manager, store = setup
+    monkeypatch.setenv("OFFLINE_SANDBOX", "0")
+    result = manager.enter_connected_paper(
+        dict(signal(), quote_timestamp="2026-12-23T10:59:50+05:30"),
+        request_id="fresh")
+    assert result["action"] == "executed"
