@@ -43,9 +43,36 @@ def run_cycle(underlying,reports,now):
                         "timestamp":r.timestamp.isoformat(),"evidence":list(r.evidence)} for r in reports]
     return result
 
-def execute_candidate(*args,**kwargs):
-    """Explicit locked boundary until atomic net-risk and data provenance gates exist."""
-    return {"action":"NO_TRADE","reason":"Autonomous execution locked pending verified data and atomic net-risk enforcement","execution_enabled":False}
+def execute_candidate(provider=None,manager=None,decision=None):
+    """Opt-in internal paper execution, never a broker order call."""
+    blocked=lambda reason: {"action":"NO_TRADE","reason":reason,"execution_enabled":False}
+    if (os.getenv("ENABLE_AGENT_PAPER_ENTRY")!="1" or os.getenv("ENABLE_CONNECTED_PAPER_ENTRY")!="1"
+        or os.getenv("CONNECTED_PAPER_ONLY")!="1" or os.getenv("OFFLINE_SANDBOX")=="1"
+        or os.getenv("TRADE_MODE")!="paper"):
+        return blocked("Autonomous paper entry disabled")
+    if not provider or not manager or not decision:
+        return blocked("Missing internal decision")
+    try:
+        now=datetime.now(IST)
+        ts=datetime.fromisoformat(decision["timestamp"])
+        if ts.tzinfo is None or not 0<=(now-ts).total_seconds()<=30:
+            return blocked("Stale decision")
+        side={"BUY_CALL":"CALL","BUY_PUT":"PUT"}.get(decision["candidate"])
+        symbol=decision.get("contract")
+        if not side or not symbol or not symbol.startswith("NFO:"):
+            return blocked("No executable candidate")
+        # One attempt per underlying per five-minute bucket; durable manager dedup.
+        key=f"agent-{now.date()}-NIFTY-{now.hour:02d}-{now.minute//5:02d}"
+        capital=float(os.getenv("INITIAL_CAPITAL","50000"))
+        risk=float(os.getenv("RISK_PER_TRADE","0.01"))
+        signal=prepare_entry(provider,symbol,1,capital,risk)
+        if signal["direction"]!=side:
+            return blocked("Contract direction mismatch")
+        signal["strategy"]="AGENT"
+        signal["api_intent"]={"symbol":symbol,"lots":1}
+        return manager.enter_connected_paper(signal,request_id=key)
+    except (ValueError,KeyError,TypeError,LookupError,OverflowError):
+        return blocked("Candidate preparation failed")
 
 def position_review(status):
     """Read-only oversight; existing manager owns actual exits."""
