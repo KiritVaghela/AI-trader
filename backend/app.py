@@ -3315,6 +3315,9 @@ def api_connected_paper_enter():
     symbol, lots = body["symbol"], body["lots"]
     if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
         return jsonify({"error": "Valid NFO option symbol and positive integer lots required"}), 400
+    replay = order_manager.replay_connected_entry(request_id, symbol, lots)
+    if replay is not None:
+        return jsonify(replay), {"duplicate": 200, "rejected": 409}.get(replay["action"], 503)
     try:
         from broker.paper_entry import prepare_entry
         from data.market_data_provider import create_market_data_provider
@@ -3322,6 +3325,7 @@ def api_connected_paper_enter():
         signal = prepare_entry(provider, symbol, lots,
                                float(os.getenv("INITIAL_CAPITAL", "50000")),
                                float(os.getenv("RISK_PER_TRADE", "0.01")))
+        signal["api_intent"] = {"symbol": symbol, "lots": lots}
         result = order_manager.enter_connected_paper(signal, request_id=request_id)
     except ValueError:
         return jsonify({"error": "Instrument, quote or risk validation failed"}), 422
