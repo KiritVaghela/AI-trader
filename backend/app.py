@@ -850,7 +850,12 @@ def _scan_kite_observation():
         try:
             from strategy.kite_agents import observe
             from data.market_data_provider import create_market_data_provider
-            state["agent_report"] = observe(create_market_data_provider("kite"))
+            provider = create_market_data_provider("kite")
+            report = observe(provider)
+            if os.getenv("ENABLE_AGENT_PAPER_ENTRY") == "1":
+                from strategy.agent_pipeline import execute_candidate
+                report["paper_execution"] = execute_candidate(provider, order_manager, report)
+            state["agent_report"] = report
         except Exception as exc:
             logger.warning("Agent observation unavailable: %s", type(exc).__name__)
             state["agent_report"] = {"action":"NO_TRADE","reason":"Market evidence unavailable","execution_enabled":False}
