@@ -9,7 +9,9 @@ type Position = {
   target_price?: number; exit_price?: number; pnl: number; exit_reason?: string; quote_time?: string|null; peak_price?: number; estimated_cost?: number; estimated_net_pnl?: number;
 };
 type AgentReport = {underlying?:string; paper_execution?:{action:string;reason?:string;order_id?:string};action:string; candidate?:string; contract?:string; reason:string; timestamp?:string; reports?:{agent:string;direction:string;confidence:number;evidence:string[]}[]};
+type Spread = {order_id:string; strategy:string; underlying:string; expiry:string; quantity:number; credit:number; reserved_loss:number; legs:{symbol:string;side:string;price:number}[]; status:string; entry_time:string; exit_time?:string; exit_prices?:number[]; gross?:number; cost?:number; net?:number; exit_reason?:string};
 type Status = {
+  spread_entry_enabled?:boolean; open_spreads?:Spread[]; closed_spreads?:Spread[];
   agent_report?: AgentReport;
   agent_reports?: AgentReport[];
   connected_paper: boolean; entry_enabled: boolean; connected: boolean;
@@ -207,6 +209,26 @@ export default function PaperPage() {
         <button className={btn} disabled={!control} onClick={async()=>{try{setMessage(JSON.stringify(await fetchJSON("/api/broker/reconcile")));}catch{setMessage("Reconciliation unavailable");}}}>Reconcile</button>
       </div>
       <p role="status" className="break-all text-slate-300">{message}</p>
+    </section>
+    <section className="border border-slate-700 rounded p-4 space-y-3">
+      <h2 className="font-semibold">Defined-risk paper spreads</h2>
+      <p>Automatic spread entry: {fresh && status ? status.spread_entry_enabled ? "Configured on" : "Disabled" : "Unknown"}. Entry is controlled by deployment configuration, not this dashboard.</p>
+      <p className="text-slate-400">Both legs exit together using fresh market depth. No live broker orders.</p>
+      {!fresh && <p className="text-amber-400">Portfolio status stale; exit controls disabled.</p>}
+      {(status?.open_spreads ?? []).map(g=><div key={g.order_id} className="border border-slate-600 rounded p-3 space-y-2">
+        <p className="font-semibold">{g.underlying} · {g.strategy} · {g.expiry}</p>
+        <p>Quantity per leg: {g.quantity} · Entry credit: ₹{money(g.credit)} · Estimated reserved loss: ₹{money(g.reserved_loss)}</p>
+        {g.legs.map(l=><p key={l.symbol}>{l.side} {l.symbol} @ ₹{money(l.price)}</p>)}
+        <p>Entry: {g.entry_time} · {g.order_id}</p>
+        <button className={btn} disabled={!control || !status?.persistence_ready} onClick={()=>{if(window.confirm("Close both simulated spread legs atomically at fresh executable quotes?")) void command("/api/broker/exit",{order_id:g.order_id});}}>Exit both legs</button>
+      </div>)}
+      {fresh && !(status?.open_spreads ?? []).length && <p>No open spreads reported.</p>}
+      <h3 className="font-semibold">Closed spreads</h3>
+      {(status?.closed_spreads ?? []).map(g=><div key={g.order_id} className="border-t border-slate-700 py-2">
+        <p>{g.underlying} · {g.strategy} · {g.exit_reason} · {g.exit_time}</p>
+        <p>Gross ₹{money(g.gross)} · Estimated charges ₹{money(g.cost)} · Net ₹{money(g.net)}</p>
+        {g.legs.map((l,i)=><p key={l.symbol}>{l.side} {l.symbol} · Entry ₹{money(l.price)} · Exit ₹{money(g.exit_prices?.[i])}</p>)}
+      </div>)}
     </section>
     <section className="overflow-x-auto"><h2 className="font-semibold mb-2">Open positions</h2>
       <table className="w-full text-left"><thead><tr>{["Symbol","Qty","Entry","Last mark","SL","Target","Gross P&L","Action"].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead>
