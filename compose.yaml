@@ -1,0 +1,73 @@
+services:
+  db:
+    image: timescale/timescaledb:latest-pg17
+    environment:
+      POSTGRES_DB: trading
+      POSTGRES_USER: trader
+      POSTGRES_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trader -d trading && psql -U trader -d trading -tAc \"SELECT count(*) FROM pg_extension WHERE extname='timescaledb'\" | grep -qx 1 && psql -U trader -d trading -tAc \"SELECT to_regclass('public.daily_performance') IS NOT NULL\" | grep -qx t"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    mem_limit: 768m
+    networks: [offline]
+  backend:
+    build: .
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: trading
+      DB_USER: trader
+      DB_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      TRADE_MODE: paper
+      ORDER_CONFIRMATION: manual
+      KITE_API_KEY: ""
+      KITE_API_SECRET: ""
+      KITE_ACCESS_TOKEN: ""
+      ZERODHA_API_KEY: ""
+      ZERODHA_API_SECRET: ""
+      ZERODHA_ACCESS_TOKEN: ""
+      TRUEDATA_USER: ""
+      TRUEDATA_PASSWORD: ""
+      PORT: "5050"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    ports:
+      - "127.0.0.1:5050:5050"
+    volumes:
+      - models:/app/models/saved
+      - logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/api/broker/status', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 60s
+    mem_limit: 2g
+    networks: [offline]
+  dashboard:
+    build:
+      context: dashboard
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 768m
+    networks: [offline]
+networks:
+  offline:
+    internal: true
+volumes:
+  db_data:
+  models:
+  logs:
