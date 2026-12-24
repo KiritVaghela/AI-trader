@@ -25,3 +25,7 @@ backtest_results/
 
 # OS
 .DS_Store
+
+# Local Docker secrets
+.env.docker
+.venv312/
