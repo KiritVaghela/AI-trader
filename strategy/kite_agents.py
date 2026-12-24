@@ -11,11 +11,15 @@ def stamp(value):
         raise ValueError("Missing exchange timestamp")
     return value.replace(tzinfo=IST) if value.tzinfo is None else value.astimezone(IST)
 
-def observe(provider,clock=lambda:datetime.now(IST)):
+INDEX_SPOTS={"NIFTY":"NSE:NIFTY 50","BANKNIFTY":"NSE:NIFTY BANK","FINNIFTY":"NSE:NIFTY FIN SERVICE","MIDCPNIFTY":"NSE:NIFTY MID SELECT","NIFTYNXT50":"NSE:NIFTY NEXT 50"}
+
+def observe(provider,clock=lambda:datetime.now(IST),underlying="NIFTY"):
+    if not underlying.isascii() or not underlying.isalnum():
+        raise ValueError("Invalid underlying")
     now=clock()
     if not entry_open(now) or (now.hour,now.minute)<(9,45):
-        return run_cycle("NIFTY",[],now)
-    spotkey="NSE:NIFTY 50"
+        return run_cycle(underlying,[],now)
+    spotkey=INDEX_SPOTS.get(underlying,"NSE:"+underlying)
     spotquote=provider.quotes([spotkey])[spotkey]
     spot=float(spotquote["last_price"])
     if not isfinite(spot) or spot<=0 or not fresh(stamp(spotquote["timestamp"]),clock(),30):
@@ -27,7 +31,7 @@ def observe(provider,clock=lambda:datetime.now(IST)):
         end=stamp(row["timestamp"])+timedelta(minutes=1)
         if end<=now:
             bars.append(Candle(end,*[float(row[k]) for k in ("open","high","low","close")]))
-    instruments=[i for i in provider.instruments("NFO") if i["name"]=="NIFTY" and i["instrument_type"] in ("CE","PE") and i["expiry"]>=now.date()]
+    instruments=[i for i in provider.instruments("NFO") if i["name"]==underlying and i["instrument_type"] in ("CE","PE") and i["expiry"]>=now.date()]
     expiry=min(i["expiry"] for i in instruments)
     instruments=[i for i in instruments if i["expiry"]==expiry]
     strikes=sorted({i["strike"] for i in instruments})
@@ -39,17 +43,18 @@ def observe(provider,clock=lambda:datetime.now(IST)):
     rows=[]
     for i,key in zip(instruments,keys):
         q=quotes[key]
-        rows.append(OptionRow("NIFTY",expiry,float(i["strike"]),i["instrument_type"],q["oi"],stamp(q["timestamp"]),float(q["depth"]["buy"][0]["price"]),float(q["depth"]["sell"][0]["price"]),q["volume"]))
+        rows.append(OptionRow(underlying,expiry,float(i["strike"]),i["instrument_type"],q["oi"],stamp(q["timestamp"]),float(q["depth"]["buy"][0]["price"]),float(q["depth"]["sell"][0]["price"]),q["volume"]))
     now=clock()
     if not fresh(stamp(spotquote["timestamp"]),now,30):
         raise ValueError("Spot expired during acquisition")
-    reports=[sentiment_agent("NIFTY",bars,now,float(spotquote["ohlc"]["close"])),levels_agent("NIFTY",bars,now),chain_agent("NIFTY",rows,now,spot),regime_agent("NIFTY",bars,now)]
-    result=run_cycle("NIFTY",reports,now)
+    reports=[sentiment_agent(underlying,bars,now,float(spotquote["ohlc"]["close"])),levels_agent(underlying,bars,now),chain_agent(underlying,rows,now,spot),regime_agent(underlying,bars,now)]
+    result=run_cycle(underlying,reports,now)
     side={"BUY_CALL":"CE","BUY_PUT":"PE"}.get(result["candidate"])
     if side:
         choices=[i for i in instruments if i["instrument_type"]==side and i["strike"]==strikes[atm]]
         if len(choices)==1:
             result["contract"]="NFO:"+choices[0]["tradingsymbol"]
+    result["snapshot"]={"spot_timestamp":stamp(spotquote["timestamp"]).isoformat(),"previous_close":float(spotquote["ohlc"]["close"]),"candles":[{"timestamp":b.timestamp.isoformat(),"open":b.open,"high":b.high,"low":b.low,"close":b.close} for b in bars],"quotes":[{"symbol":key,"timestamp":stamp(quotes[key]["timestamp"]).isoformat(),"bid":float(quotes[key]["depth"]["buy"][0]["price"]),"ask":float(quotes[key]["depth"]["sell"][0]["price"]),"bid_qty":int(quotes[key]["depth"]["buy"][0]["quantity"]),"ask_qty":int(quotes[key]["depth"]["sell"][0]["quantity"]),"oi":quotes[key]["oi"],"volume":quotes[key]["volume"],"strike":float(i["strike"]),"side":i["instrument_type"],"lot_size":int(i["lot_size"])} for i,key in zip(instruments,keys)]}
     result["spot"]=spot
     result["expiry"]=expiry.isoformat()
     return result
