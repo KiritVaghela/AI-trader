@@ -2054,6 +2054,25 @@ def _tick_monitor_loop():
                 time.sleep(30)
                 continue
 
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                if now.weekday() < 5 and 555 <= now.hour * 60 + now.minute < 930:
+                    for managed in order_manager.open_positions:
+                        key = "managed:" + managed.symbol
+                        if time.monotonic() - _tick_monitor_rest_ts.get(key, -100) < 5:
+                            continue
+                        _tick_monitor_rest_ts[key] = time.monotonic()
+                        try:
+                            if kite_provider is None:
+                                from data.market_data_provider import create_market_data_provider
+                                kite_provider = create_market_data_provider("kite")
+                            bid = kite_provider.exit_quote(managed.symbol, quantity=managed.quantity)
+                            if bid is not None:
+                                order_manager.check_sl_target(managed.symbol, bid)
+                        except Exception as exc:
+                            logger.warning("Managed paper quote unavailable: %s", type(exc).__name__)
+                time.sleep(1)
+                continue
+
             all_positions = paper_positions_by_mode.get("test", []) + paper_positions_by_mode.get("live", [])
             open_positions = [p for p in all_positions if p["status"] == "OPEN"]
             if not open_positions:
@@ -3322,7 +3341,7 @@ def api_broker_exit():
             return jsonify({"error": "Open position not found"}), 404
         try:
             from data.market_data_provider import create_market_data_provider
-            price = create_market_data_provider("kite").exit_quote(pos.symbol)
+            price = create_market_data_provider("kite").exit_quote(pos.symbol, quantity=pos.quantity)
         except Exception:
             price = None
         if price is None:
