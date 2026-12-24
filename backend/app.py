@@ -843,8 +843,17 @@ def _scan_kite_observation():
     state["regime"] = "UNKNOWN"
     state["status"] = "idle"
     state["last_price"] = 0
+    state["agent_report"] = {"action":"NO_TRADE","reason":"Outside session or agent observation disabled","execution_enabled":False}
     if not market_open(now):
         return
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1" and os.getenv("ENABLE_AGENT_OBSERVATION") == "1":
+        try:
+            from strategy.kite_agents import observe
+            from data.market_data_provider import create_market_data_provider
+            state["agent_report"] = observe(create_market_data_provider("kite"))
+        except Exception as exc:
+            logger.warning("Agent observation unavailable: %s", type(exc).__name__)
+            state["agent_report"] = {"action":"NO_TRADE","reason":"Market evidence unavailable","execution_enabled":False}
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     end = now.replace(second=0, microsecond=0)
     if clock.monotonic() - _kite_last_recovery >= 300:
@@ -3483,6 +3492,7 @@ def api_connected_paper_status():
                                and os.getenv("TRADE_MODE") == "paper"
                                and os.getenv("ORDER_CONFIRMATION") == "manual")
     result["live_execution_enabled"] = False
+    result["agent_report"] = state.get("agent_report") if connected_mode else None
     return jsonify(result)
 
 
