@@ -3685,7 +3685,8 @@ def api_broker_exit():
                 from data.market_data_provider import create_market_data_provider
                 from strategy.spread_monitor import fetch_legs
                 short,long=fetch_legs(create_market_data_provider("kite"),[l["symbol"] for l in group["legs"]])
-                return jsonify(order_manager.exit_spread(order_id,short,long,"MANUAL_EXIT"))
+                result = order_manager.exit_spread(order_id,short,long,"MANUAL_EXIT")
+                return jsonify(result), {"executed":200,"duplicate":200,"rejected":409,"uncertain":503}.get(result.get("action"),503)
             except Exception:
                 return jsonify({"error":"Fresh two-leg exit evidence unavailable; spread retained"}),409
         pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
