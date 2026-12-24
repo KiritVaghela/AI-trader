@@ -31,7 +31,7 @@ def validate_groups(groups):
 
 def enter(m,short,long,lots,key):
     now=datetime.now(IST)
-    if m.mode!="paper" or os.getenv("CONNECTED_PAPER_ONLY")!="1" or os.getenv("ENABLE_AGENT_PAPER_ENTRY")!="1" or os.getenv("ENABLE_CONNECTED_PAPER_ENTRY")!="1":
+    if m.mode!="paper" or os.getenv("CONNECTED_PAPER_ONLY")!="1" or os.getenv("ENABLE_AGENT_SPREAD_ENTRY")!="1" or os.getenv("ENABLE_AGENT_PAPER_ENTRY")!="1" or os.getenv("ENABLE_CONNECTED_PAPER_ENTRY")!="1":
         return reject("Spread execution disabled")
     if not isinstance(key,str) or not 1<=len(key)<=128 or not m._store or m._persistence_failed:
         return reject("Invalid request or persistence unavailable")
