@@ -1,5 +1,6 @@
 """Kite read-only data adapter. No order execution methods are exposed."""
 import os
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -43,18 +44,30 @@ class KiteMarketDataAdapter:
         return self._client.quote(list(symbols))
 
     def resolve_token(self, symbol, as_of):
-        if symbol == "NIFTY-I":
+        if symbol in ("NIFTY-I", "BANKNIFTY-I", "FINNIFTY-I"):
             # Only current front-month futures; never silently substitute spot
             # or pretend current contracts cover historical roll periods.
             today = datetime.now(IST).date()
             if _ist(as_of).date() != today:
                 raise ValueError("Historical continuous futures require explicit contract mapping")
             futures = [i for i in self.instruments("NFO")
-                       if i["name"] == "NIFTY" and i["instrument_type"] == "FUT"
+                       if i["name"] == symbol[:-2] and i["instrument_type"] == "FUT"
                        and i["expiry"] >= today]
             if not futures:
-                raise LookupError("No active NIFTY futures contract")
+                raise LookupError("No active futures contract")
             return min(futures, key=lambda i: i["expiry"])["instrument_token"]
+        # Legacy collector aliases encode the actual expiry, not Kite's
+        # weekly/monthly naming convention. Resolve against instrument metadata.
+        match = re.fullmatch(r"(BANKNIFTY|FINNIFTY|NIFTY)(\d{6})(\d+)(CE|PE)", symbol)
+        if match:
+            name, expiry_code, strike, side = match.groups()
+            expiry = datetime.strptime(expiry_code, "%y%m%d").date()
+            matches = [i for i in self.instruments("NFO")
+                       if i["name"] == name and i["expiry"] == expiry
+                       and i["strike"] == int(strike) and i["instrument_type"] == side]
+            if len(matches) != 1:
+                raise LookupError("Option alias not uniquely resolved")
+            return matches[0]["instrument_token"]
         exchange, sep, ticker = symbol.partition(":")
         if not sep or exchange not in ("NSE", "NFO"):
             raise ValueError("Use explicit NSE: or NFO: instrument symbol")
@@ -69,7 +82,7 @@ class KiteMarketDataAdapter:
         start, end = _ist(start), _ist(end)
         if start > end:
             raise ValueError("Invalid candle date range")
-        if symbol == "NIFTY-I" and start.date() != end.date():
+        if symbol.endswith("-I") and start.date() != end.date():
             raise ValueError("Continuous futures roll mapping not implemented")
         token = self.resolve_token(symbol, start)
         rows = []
@@ -101,6 +114,7 @@ class KiteMarketDataAdapter:
             raise RuntimeError("Stream already started")
         if not symbols:
             raise ValueError("No instruments to subscribe")
+        symbols = list(symbols)
         now = datetime.now(IST)
         mapping = {self.resolve_token(symbol, now): symbol for symbol in symbols}
         if len(mapping) != len(symbols):
@@ -114,6 +128,7 @@ class KiteMarketDataAdapter:
         self._ws_connected = False
 
         def on_connect(ws, response):
+            previous_volume.clear()
             ws.subscribe(list(mapping))
             ws.set_mode(ws.MODE_FULL, list(mapping))
             self._ws_connected = True
