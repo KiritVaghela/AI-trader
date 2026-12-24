@@ -903,7 +903,8 @@ def _scan_kite_observation():
             provider = create_market_data_provider("kite")
             from strategy.holding_quotes import capture
             with order_manager._lock:
-                holdings = order_manager.to_dict()["open_positions"]
+                portfolio = order_manager.to_dict()
+                holdings = portfolio["open_positions"] + [leg for group in portfolio.get("open_spreads",[]) for leg in group["legs"]]
             for holding_report in capture(provider, holdings):
                 audit.append({"event":"observation","report":holding_report})
             reports = []
@@ -2172,6 +2173,19 @@ def _tick_monitor_loop():
 
             if os.getenv("CONNECTED_PAPER_ONLY") == "1":
                 if market_open(now):
+                    for group in order_manager.to_dict().get("open_spreads",[]):
+                        key="spread:"+group["order_id"]
+                        if time.monotonic()-_tick_monitor_rest_ts.get(key,-100)<5:
+                            continue
+                        _tick_monitor_rest_ts[key]=time.monotonic()
+                        try:
+                            if kite_provider is None:
+                                from data.market_data_provider import create_market_data_provider
+                                kite_provider=create_market_data_provider("kite")
+                            from strategy.spread_monitor import monitor
+                            monitor(kite_provider,order_manager,group,now)
+                        except Exception as exc:
+                            logger.warning("Spread exit evidence unavailable: %s",type(exc).__name__)
                     for managed in order_manager.open_positions:
                         key = "managed:" + managed.symbol
                         if time.monotonic() - _tick_monitor_rest_ts.get(key, -100) < 5:
