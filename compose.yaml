@@ -2,14 +2,14 @@ services:
   db:
     image: timescale/timescaledb:latest-pg17
     environment:
-      POSTGRES_DB: trading
-      POSTGRES_USER: trader
-      POSTGRES_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      POSTGRES_DB: ${DB_NAME:-trading}
+      POSTGRES_USER: ${DB_USER:-trader}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
     volumes:
       - db_data:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U trader -d trading && psql -U trader -d trading -tAc \"SELECT count(*) FROM pg_extension WHERE extname='timescaledb'\" | grep -qx 1 && psql -U trader -d trading -tAc \"SELECT to_regclass('public.daily_performance') IS NOT NULL\" | grep -qx t"]
+      test: ["CMD-SHELL", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" && psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc \"SELECT count(*) FROM pg_extension WHERE extname='timescaledb'\" | grep -qx 1 && psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc \"SELECT to_regclass('public.daily_performance') IS NOT NULL\" | grep -qx t"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -22,9 +22,9 @@ services:
     environment:
       DB_HOST: db
       DB_PORT: "5432"
-      DB_NAME: trading
-      DB_USER: trader
-      DB_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      DB_NAME: ${DB_NAME:-trading}
+      DB_USER: ${DB_USER:-trader}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
       OFFLINE_SANDBOX: "1"
       INITIAL_CAPITAL: "${INITIAL_CAPITAL:-50000}"
       RISK_PER_TRADE: "${RISK_PER_TRADE:-0.01}"
