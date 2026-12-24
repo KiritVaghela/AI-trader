@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 import math
+import copy
+import uuid
 import threading
 import time
 from dataclasses import dataclass, field, asdict
@@ -343,14 +345,17 @@ class OrderManager:
                 if self._persistence_failed:
                     return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
                 if request_id in self._entry_requests:
-                    return {"action": "duplicate", "order_id": self._entry_requests[request_id]}
+                    prior = self._entry_requests[request_id]
+                    if not isinstance(prior, dict) or prior["intent"] != self._entry_intent(signal):
+                        return {"action": "rejected", "reason": "Request ID payload conflict"}
+                    return {"action": "duplicate", "order_id": prior["order_id"]}
             if self._store is None or self._persistence_failed:
                 return {"action": "rejected", "reason": "Persistent state unavailable"}
             now = datetime.now(ZoneInfo("Asia/Kolkata"))
             if now.weekday() >= 5 or not 555 <= now.hour * 60 + now.minute < 915:
                 return {"action": "rejected", "reason": "Outside entry window"}
             self.reset_daily()
-            if self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
+            if self._persistence_failed or self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
                 return {"action": "rejected", "reason": "Prior-day positions require resolution"}
             if not self._valid_signal(signal):
                 return {"action": "rejected", "reason": "Invalid signal"}
@@ -372,7 +377,86 @@ class OrderManager:
                 return {"action": "rejected", "reason": "Capital exposure limit"}
             if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
                 return {"action": "rejected", "reason": "Planned loss budget exceeded"}
-            return self._execute_entry(signal, request_id=request_id)
+            return self._commit_paper_entry(signal, request_id)
+
+    @staticmethod
+    def _entry_intent(signal):
+        return {key: signal.get(key) for key in ("symbol", "direction", "quantity", "strategy")}
+
+    def _commit_candidate(self, candidate):
+        """Commit first; on ambiguous failure freeze until durable state is reloaded."""
+        try:
+            revision = self._store.save(self._revision, candidate)
+        except Exception as exc:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Persistent state failure; restart and reconcile"
+            logger.error("Paper commit failed: %s", type(exc).__name__)
+            return False
+        self._revision = revision
+        try:
+            positions = []
+            for raw in candidate["positions"]:
+                row = dict(raw)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row[key] is not None:
+                        row[key] = datetime.fromisoformat(row[key])
+                positions.append(ManagedPosition(**row))
+            adapter = PaperAdapter()
+            adapter.authenticate()
+            adapter.restore_positions([
+                Position(symbol=p.symbol, quantity=p.quantity, average_price=p.entry_price,
+                         last_price=p.current_price, order_id=p.order_id, pnl=p.pnl)
+                for p in positions if p.status == "OPEN"])
+            self._adapter = adapter
+            self._positions = positions
+            self._daily_pnl = candidate["daily_pnl"]
+            self._trade_count = candidate["trade_count"]
+            self._entry_requests = candidate["entry_requests"]
+            self._halted = candidate["halted"]
+            self._halt_reason = candidate["halt_reason"]
+            return True
+        except Exception:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Committed state requires reload"
+            return False
+
+    def _commit_paper_entry(self, signal, request_id):
+        if not self._adapter.is_connected:
+            return {"action": "rejected", "reason": "Paper adapter disconnected"}
+        price = signal["entry_premium"]
+        order_id = "PAPER-" + uuid.uuid4().hex
+        candidate = self.snapshot()
+        pos = ManagedPosition(order_id=order_id, symbol=signal["symbol"],
+                              direction=signal["direction"], strategy=signal.get("strategy", ""),
+                              entry_time=datetime.now(), entry_price=price, quantity=signal["quantity"],
+                              sl_price=signal["sl_price"], target_price=signal["target_price"],
+                              current_price=price, peak_price=price)
+        row = asdict(pos)
+        row["entry_time"] = pos.entry_time.isoformat()
+        candidate["positions"].append(row)
+        candidate["trade_count"] += 1
+        candidate["entry_requests"][request_id] = {"order_id": order_id, "intent": self._entry_intent(signal)}
+        if not self._commit_candidate(candidate):
+            return {"action": "uncertain", "reason": "Reload durable state before retry"}
+        return {"action": "executed", "order_id": order_id, "fill_price": price}
+
+    def _commit_paper_exit(self, pos, price, reason):
+        if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            return {"action": "rejected", "reason": "Valid exit price required"}
+        candidate = self.snapshot()
+        row = next(r for r in candidate["positions"] if r["order_id"] == pos.order_id)
+        pnl = (price - pos.entry_price) * pos.quantity
+        row.update(status="CLOSED", exit_time=datetime.now().isoformat(),
+                   exit_price=price, exit_reason=reason, pnl=pnl)
+        candidate["daily_pnl"] += pnl
+        if candidate["daily_pnl"] <= self._max_daily_loss:
+            candidate["halted"] = True
+            candidate["halt_reason"] = "Daily loss limit reached"
+        if not self._commit_candidate(candidate):
+            return {"action": "uncertain", "reason": "Reload durable state before retry"}
+        return {"action": "executed", "pnl": pnl, "order_id": pos.order_id}
 
     def confirm_signal(self, index: int) -> dict:
         """
@@ -484,6 +568,11 @@ class OrderManager:
             if not pos:
                 return {"action": "rejected", "reason": f"No open position with ID {order_id}"}
 
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                if self._store is None:
+                    return {"action": "rejected", "reason": "Persistent state unavailable"}
+                return self._commit_paper_exit(pos, price, reason)
+
             resp = self._adapter.sell(
                 symbol=pos.symbol,
                 quantity=pos.quantity,
@@ -561,7 +650,7 @@ class OrderManager:
                     self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT")
                 elif pos.peak_price >= pos.entry_price * 1.10:
                     pos.sl_price = max(pos.sl_price, round(pos.peak_price * 0.95, 2))
-                if pos.status == "OPEN":
+                if pos in self._positions and pos.status == "OPEN":
                     self._persist()
 
     # ── Safety ────────────────────────────────────────────────────────
