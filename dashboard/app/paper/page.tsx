@@ -6,12 +6,12 @@ import { fetchJSON } from "@/lib/api";
 type Position = {
   order_id: string; symbol: string; direction: string; quantity?: number;
   entry_price: number; current_price?: number; sl_price?: number;
-  target_price?: number; exit_price?: number; pnl: number; exit_reason?: string;
+  target_price?: number; exit_price?: number; pnl: number; exit_reason?: string; quote_time?: string|null; peak_price?: number; estimated_cost?: number; estimated_net_pnl?: number;
 };
 type Status = {
   connected_paper: boolean; entry_enabled: boolean; connected: boolean;
   persistence_ready: boolean; halted: boolean; halt_reason: string;
-  daily_pnl: number; trade_count: number; max_daily_loss: number;
+  daily_pnl: number; daily_estimated_costs?: number; daily_estimated_net_pnl?: number; trade_count: number; max_daily_loss: number;
   max_concurrent: number; trading_day: string;
   open_positions: Position[]; closed_positions: Position[];
 };
@@ -142,6 +142,8 @@ export default function PaperPage() {
     <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {[
         ["Daily realized P&L (gross)", money(status?.daily_pnl)],
+        ["Estimated charges", money(status?.daily_estimated_costs)],
+        ["Estimated net P&L", money(status?.daily_estimated_net_pnl)],
         ["Trades today", status?.trade_count ?? "—"],
         ["Daily loss limit", money(status?.max_daily_loss)],
         ["Persistence", status?.persistence_ready ? "Ready" : "Unavailable"],
@@ -194,13 +196,13 @@ export default function PaperPage() {
     </section>
     <section className="overflow-x-auto"><h2 className="font-semibold mb-2">Open positions</h2>
       <table className="w-full text-left"><thead><tr>{["Symbol","Qty","Entry","Last mark","SL","Target","Gross P&L","Action"].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead>
-        <tbody>{status?.open_positions.map(p=><tr key={p.order_id} className="border-t border-slate-700"><td className="p-2">{p.symbol}</td><td>{p.quantity}</td><td>{money(p.entry_price)}</td><td>{money(p.current_price)}</td><td>{money(p.sl_price)}</td><td>{money(p.target_price)}</td><td>{money(p.pnl)}</td><td><button className={btn} disabled={!control || !status.persistence_ready} onClick={()=>{if(window.confirm("Exit this simulated position at a fresh bid?")) void command("/api/broker/exit",{order_id:p.order_id});}}>Exit</button></td></tr>)}</tbody>
+        <tbody>{status?.open_positions.map(p=><tr key={p.order_id} className="border-t border-slate-700"><td className="p-2">{p.symbol}</td><td>{p.quantity}</td><td>{money(p.entry_price)}</td><td>{money(p.current_price)}<div className="text-xs text-slate-400">{p.quote_time ?? "Unmarked"}</div></td><td>{money(p.sl_price)}</td><td>{money(p.target_price)}</td><td>{money(p.pnl)}</td><td><button className={btn} disabled={!control || !status.persistence_ready} onClick={()=>{if(window.confirm("Exit this simulated position at a fresh bid?")) void command("/api/broker/exit",{order_id:p.order_id});}}>Exit</button></td></tr>)}</tbody>
       </table>
       {!status?.open_positions.length && <p className="text-slate-400">No open positions reported.</p>}
     </section>
     <section className="overflow-x-auto"><h2 className="font-semibold mb-2">Closed positions</h2>
-      <table className="w-full text-left"><thead><tr>{["Symbol","Entry","Exit","Gross P&L","Reason"].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead>
-        <tbody>{status?.closed_positions.map(p=><tr key={p.order_id} className="border-t border-slate-700"><td className="p-2">{p.symbol}</td><td>{money(p.entry_price)}</td><td>{money(p.exit_price)}</td><td>{money(p.pnl)}</td><td>{p.exit_reason}</td></tr>)}</tbody>
+      <table className="w-full text-left"><thead><tr>{["Symbol","Entry","Exit","Gross P&L","Est. charges","Est. net P&L","Reason"].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead>
+        <tbody>{status?.closed_positions.map(p=><tr key={p.order_id} className="border-t border-slate-700"><td className="p-2">{p.symbol}</td><td>{money(p.entry_price)}</td><td>{money(p.exit_price)}</td><td>{money(p.pnl)}</td><td>{money(p.estimated_cost)}</td><td>{money(p.estimated_net_pnl)}</td><td>{p.exit_reason}</td></tr>)}</tbody>
       </table>
     </section>
   </main>;
