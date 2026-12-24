@@ -3297,6 +3297,56 @@ def api_broker_reconcile():
     return jsonify(order_manager.reconcile())
 
 
+@app.route("/api/broker/paper/instruments")
+def api_connected_paper_instruments():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    query = request.args.get("q", "").strip().upper()
+    if not 3 <= len(query) <= 80:
+        return jsonify({"error": "Search requires 3 to 80 characters"}), 400
+    try:
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        provider = create_market_data_provider("kite")
+        rows = [{"symbol": "NFO:" + i["tradingsymbol"], "underlying": i["name"],
+                 "expiry": i["expiry"].isoformat(), "strike": i["strike"],
+                 "side": i["instrument_type"], "lot_size": int(i["lot_size"])}
+                for i in provider.instruments("NFO")
+                if i["instrument_type"] in ("CE", "PE") and i["expiry"] >= today
+                and query in ("NFO:" + i["tradingsymbol"]).upper()]
+        rows.sort(key=lambda i: (i["expiry"], i["underlying"], i["strike"], i["side"]))
+        return jsonify({"instruments": rows[:100], "truncated": len(rows) > 100})
+    except Exception as exc:
+        logger.warning("Instrument search failed: %s", type(exc).__name__)
+        return jsonify({"error": "Instrument master unavailable"}), 503
+
+
+@app.route("/api/broker/paper/preview", methods=["POST"])
+def api_connected_paper_preview():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {"symbol", "lots"}:
+        return jsonify({"error": "Provide symbol and lots only"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Invalid symbol or lots"}), 400
+    try:
+        from broker.paper_entry import prepare_entry
+        from data.market_data_provider import create_market_data_provider
+        signal = prepare_entry(create_market_data_provider("kite"), symbol, lots,
+                               float(os.getenv("INITIAL_CAPITAL", "50000")),
+                               float(os.getenv("RISK_PER_TRADE", "0.01")))
+        return jsonify({"preview": signal, "estimated_cost": signal["entry_premium"] * signal["quantity"],
+                        "planned_loss": (signal["entry_premium"] - signal["sl_price"]) * signal["quantity"]})
+    except (ValueError, LookupError):
+        return jsonify({"error": "Instrument, quote or risk validation failed"}), 422
+    except Exception as exc:
+        logger.warning("Paper preview failed: %s", type(exc).__name__)
+        return jsonify({"error": "Quote unavailable"}), 503
+
+
 @app.route("/api/broker/paper/status")
 def api_connected_paper_status():
     connected_mode = os.getenv("CONNECTED_PAPER_ONLY") == "1" and os.getenv("OFFLINE_SANDBOX") != "1"
