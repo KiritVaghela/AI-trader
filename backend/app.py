@@ -2101,9 +2101,9 @@ def _tick_monitor_loop():
                             if kite_provider is None:
                                 from data.market_data_provider import create_market_data_provider
                                 kite_provider = create_market_data_provider("kite")
-                            bid = kite_provider.exit_quote(managed.symbol, quantity=managed.quantity)
+                            bid = kite_provider.exit_quote(managed.symbol, quantity=managed.quantity, with_timestamp=True)
                             if bid is not None:
-                                order_manager.check_sl_target(managed.symbol, bid)
+                                order_manager.check_sl_target(managed.symbol, bid["price"], quote_timestamp=bid["timestamp"])
                         except Exception as exc:
                             logger.warning("Managed paper quote unavailable: %s", type(exc).__name__)
                 time.sleep(1)
@@ -3586,7 +3586,8 @@ def api_broker_exit():
             return jsonify({"error": "Open position not found"}), 404
         try:
             from data.market_data_provider import create_market_data_provider
-            price = create_market_data_provider("kite").exit_quote(pos.symbol, quantity=pos.quantity)
+            bid = create_market_data_provider("kite").exit_quote(pos.symbol, quantity=pos.quantity, with_timestamp=True)
+            price = bid["price"] if bid else None
         except Exception:
             price = None
         if price is None:
@@ -3598,7 +3599,8 @@ def api_broker_exit():
             return jsonify({"error": "Invalid price"}), 400
     if not order_id:
         return jsonify({"error": "order_id required"}), 400
-    result = order_manager.exit_position(order_id, price=price, reason="MANUAL_EXIT")
+    result = order_manager.exit_position(order_id, price=price, reason="MANUAL_EXIT",
+        quote_timestamp=bid["timestamp"] if os.getenv("CONNECTED_PAPER_ONLY") == "1" else None)
     return jsonify(result)
 
 
