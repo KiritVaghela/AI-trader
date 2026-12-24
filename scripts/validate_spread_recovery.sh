@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DB_PASSWORD=disposable-validation-only
-project="ai-trader-spread-recovery-$"
+project="ai-trader-spread-recovery-$$"
 dc=(docker compose -p "$project" -f compose.yaml)
 override=$(mktemp)
 cat > "$override" <<'YAML'
