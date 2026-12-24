@@ -1,0 +1,20 @@
+# Explicit opt-in: docker compose -f compose.yaml -f compose.paper.yaml up -d
+services:
+  backend:
+    environment:
+      OFFLINE_SANDBOX: "0"
+      MARKET_DATA_PROVIDER: kite
+      TRADE_MODE: paper
+      ORDER_CONFIRMATION: manual
+      KITE_API_KEY: "${KITE_API_KEY:?Set KITE_API_KEY in .env}"
+      KITE_ACCESS_TOKEN: "${KITE_ACCESS_TOKEN:?Set KITE_ACCESS_TOKEN in .env}"
+      KITE_API_SECRET: ""
+      ZERODHA_API_KEY: ""
+      ZERODHA_API_SECRET: ""
+      ZERODHA_ACCESS_TOKEN: ""
+      TRUEDATA_USER: ""
+      TRUEDATA_PASSWORD: ""
+      TZ: Asia/Kolkata
+    networks: [offline, market_egress]
+networks:
+  market_egress: {}
