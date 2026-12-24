@@ -838,7 +838,7 @@ _agent_stream_day = None
 from strategy.agent_stream import TickTrigger
 _agent_tick_trigger = TickTrigger()
 
-def _agent_stream_ready(now,names):
+def _agent_stream_ready(now,names,held_symbols=()):
     global _agent_stream_provider, _agent_stream_day
     from strategy.kite_agents import INDEX_SPOTS
     from data.market_data_provider import create_market_data_provider
@@ -847,9 +847,12 @@ def _agent_stream_ready(now,names):
         _agent_stream_provider = None
     if _agent_stream_provider is None:
         provider = create_market_data_provider("kite")
-        provider.stream([INDEX_SPOTS.get(n,"NSE:"+n) for n in names],_agent_tick_trigger.on_tick)
+        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),_agent_tick_trigger.on_tick)
         _agent_stream_provider = provider
         _agent_stream_day = now.date()
+    missing=set(held_symbols)-set(_agent_stream_provider._stream_mapping.values())
+    if missing:
+        _agent_stream_provider.add_stream_symbols(sorted(missing))
     return _agent_tick_trigger.consume()
 
 def _scan_kite_observation():
@@ -881,7 +884,7 @@ def _scan_kite_observation():
                 audit.append({"event":"observation","report":holding_report})
             reports = []
             names = list(dict.fromkeys(n.strip().upper() for n in os.getenv("AGENT_UNDERLYINGS","NIFTY").split(",") if n.strip()))[:5]
-            if os.getenv("ENABLE_AGENT_STREAM") == "1" and not _agent_stream_ready(now,names):
+            if os.getenv("ENABLE_AGENT_STREAM") == "1" and not _agent_stream_ready(now,names,[p['symbol'] for p in holdings]):
                 return
             for name in names:
                 report = observe(provider, underlying=name.strip().upper())
