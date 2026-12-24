@@ -24,7 +24,7 @@ class MemoryStore:
 
 
 @pytest.fixture
-def setup(monkeypatch):
+def setup(monkeypatch, request):
     monkeypatch.setenv("TRADE_MODE", "paper")
     monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
     monkeypatch.setenv("INITIAL_CAPITAL", "50000")
@@ -32,6 +32,13 @@ def setup(monkeypatch):
     monkeypatch.setenv("MAX_DAILY_LOSS", "-5000")
     monkeypatch.setenv("MAX_TRADES_PER_DAY", "5")
     monkeypatch.setenv("MAX_CONCURRENT_POSITIONS", "1")
+    from unittest.mock import patch
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    clock = patch("broker.order_manager.datetime", wraps=datetime)
+    mocked = clock.start()
+    mocked.now.side_effect = lambda tz=None: datetime(2026, 12, 23, 11, 0, tzinfo=tz)
+    request.addfinalizer(clock.stop)
     store = MemoryStore()
     manager = OrderManager()
     manager.initialize_persistence(store)
@@ -46,7 +53,7 @@ def signal():
 
 def test_restart_restores_holding_and_counter(setup):
     manager, store = setup
-    assert manager.enter_connected_paper(signal())["action"] == "executed"
+    assert manager.enter_connected_paper(signal(), request_id="test-entry")["action"] == "executed"
     restored = OrderManager()
     restored.initialize_persistence(store)
     restored.connect()
@@ -60,15 +67,15 @@ def test_restart_restores_holding_and_counter(setup):
 def test_write_failure_halts(setup):
     manager, store = setup
     store.fail = True
-    assert manager.enter_connected_paper(signal())["action"] == "uncertain"
+    assert manager.enter_connected_paper(signal(), request_id="test-entry")["action"] == "uncertain"
     assert manager.is_halted
     assert manager.resume()["halted"]
-    assert manager.enter_connected_paper(signal())["action"] == "rejected"
+    assert manager.enter_connected_paper(signal(), request_id="test-entry")["action"] == "uncertain"
 
 
 def test_emergency_survives_restart(setup):
     manager, store = setup
-    manager.enter_connected_paper(signal())
+    manager.enter_connected_paper(signal(), request_id="test-entry")
     manager.kill_switch()
     restored = OrderManager()
     restored.initialize_persistence(store)
@@ -77,3 +84,26 @@ def test_emergency_survives_restart(setup):
     restored.check_sl_target("NFO:TESTCE", 19)
     assert not restored.open_positions
     assert restored.daily_pnl == -65
+
+
+def test_duplicate_request_survives_restart(setup):
+    manager, store = setup
+    first = manager.enter_connected_paper(signal(), request_id="unique")
+    assert first["action"] == "executed"
+    restored = OrderManager()
+    restored.initialize_persistence(store)
+    restored.connect()
+    duplicate = restored.enter_connected_paper(signal(), request_id="unique")
+    assert duplicate == {"action": "duplicate", "order_id": first["order_id"]}
+    assert restored.trade_count == 1
+
+
+def test_concurrent_duplicate_requests(setup):
+    from concurrent.futures import ThreadPoolExecutor
+    manager, store = setup
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: manager.enter_connected_paper(
+            signal(), request_id="same-request"), range(4)))
+    assert sum(r["action"] == "executed" for r in results) == 1
+    assert sum(r["action"] == "duplicate" for r in results) == 3
+    assert manager.trade_count == 1
