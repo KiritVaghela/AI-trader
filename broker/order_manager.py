@@ -391,6 +391,13 @@ class OrderManager:
                 return {"action": "rejected", "reason": "Capital exposure limit"}
             if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
                 return {"action": "rejected", "reason": "Planned loss budget exceeded"}
+            if signal.get("strategy") == "AGENT":
+                if os.getenv("ENABLE_AGENT_PAPER_ENTRY") != "1" or os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+                    return {"action":"rejected","reason":"Autonomous paper entry disabled"}
+                from strategy.agent_pipeline import risk_preflight
+                reason = risk_preflight(signal, self.to_dict(), capital, risk)
+                if reason:
+                    return {"action":"rejected","reason":reason}
             # Offline synthetic lifecycle tests have no exchange quote.
             if os.getenv("OFFLINE_SANDBOX") != "1":
                 try:
