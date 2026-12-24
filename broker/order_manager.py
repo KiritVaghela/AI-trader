@@ -18,6 +18,7 @@ tracks WHAT happened (position state).
 from __future__ import annotations
 
 import os
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -95,7 +96,7 @@ class OrderManager:
 
         # Initialize the appropriate adapter
         if self._mode == "zerodha":
-            self._adapter: BrokerAdapter = ZerodhaAdapter()
+            raise RuntimeError("Live execution blocked pending order lifecycle validation")
         else:
             self._adapter: BrokerAdapter = PaperAdapter()
 
@@ -186,6 +187,8 @@ class OrderManager:
           order_id: (if executed)
         """
         with self._lock:
+            if not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Invalid signal quantity or price"}
             # ── Safety checks ─────────────────────────────────────────
 
             # 1. Halted?
@@ -239,6 +242,12 @@ class OrderManager:
             if index < 0 or index >= len(self._pending_signals):
                 return {"action": "rejected", "reason": "Invalid signal index"}
             signal = self._pending_signals.pop(index)
+            try:
+                age = (datetime.now() - datetime.fromisoformat(signal["received_at"])).total_seconds()
+            except (ValueError, KeyError, TypeError):
+                age = float("inf")
+            if not 0 <= age <= 60 or not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Expired or invalid signal"}
             if self._halted or self._daily_pnl <= self._max_daily_loss:
                 return {"action": "rejected", "reason": "Trading halted or loss limit reached"}
             if self._trade_count >= self._max_trades or len(self.open_positions) >= self._max_concurrent:
@@ -256,10 +265,24 @@ class OrderManager:
             logger.info(f"Signal REJECTED by user: {signal.get('symbol')}")
             return {"action": "rejected", "reason": "Rejected by user"}
 
+    @staticmethod
+    def _valid_signal(signal):
+        try:
+            quantity = signal.get("quantity", signal.get("lots"))
+            entry = signal["entry_premium"]
+            sl = signal.get("sl_price", entry * 0.85)
+            target = signal.get("target_price", entry * 1.50)
+            return (type(quantity) is int and quantity > 0
+                    and bool(signal["symbol"]) and signal.get("direction") in ("CALL", "PUT")
+                    and all(math.isfinite(x) for x in (entry, sl, target))
+                    and 0 < sl < entry < target)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
     def _execute_entry(self, signal: dict) -> dict:
         """Place the actual entry order via the adapter."""
         symbol = signal["symbol"]
-        quantity = signal.get("lots", 65)
+        quantity = signal.get("quantity", signal.get("lots"))
         entry_premium = signal.get("entry_premium", 0)
 
         resp = self._adapter.buy(
@@ -269,7 +292,8 @@ class OrderManager:
             tag=signal.get("strategy", "")[:20],
         )
 
-        if resp.status in (OrderStatus.COMPLETE, OrderStatus.OPEN):
+        if (resp.status == OrderStatus.COMPLETE and resp.filled_quantity == quantity
+                and math.isfinite(resp.average_price) and resp.average_price > 0):
             fill_price = resp.average_price if resp.average_price > 0 else entry_premium
             pos = ManagedPosition(
                 order_id=resp.order_id,
@@ -278,6 +302,7 @@ class OrderManager:
                 strategy=signal.get("strategy", ""),
                 entry_time=datetime.now(),
                 entry_price=fill_price,
+                current_price=fill_price,
                 quantity=quantity,
                 sl_price=signal.get("sl_price", fill_price * 0.85),
                 target_price=signal.get("target_price", fill_price * 1.50),
@@ -319,7 +344,8 @@ class OrderManager:
                 tag=reason[:20],
             )
 
-            if resp.status in (OrderStatus.COMPLETE, OrderStatus.OPEN):
+            if (resp.status == OrderStatus.COMPLETE and resp.filled_quantity == pos.quantity
+                    and math.isfinite(resp.average_price) and resp.average_price > 0):
                 fill = resp.average_price if resp.average_price > 0 else price
                 pnl = (fill - pos.entry_price) * pos.quantity
                 pos.status = "CLOSED"
@@ -365,6 +391,8 @@ class OrderManager:
 
     def check_sl_target(self, symbol: str, current_price: float):
         """Check if any open position has hit SL or target. Called by tick monitor."""
+        if not math.isfinite(current_price) or current_price <= 0:
+            return
         with self._lock:
             for pos in self._positions:
                 if pos.symbol != symbol or pos.status != "OPEN":
@@ -398,12 +426,14 @@ class OrderManager:
                     result = self.exit_position(pos.order_id, price=pos.current_price, reason="KILL_SWITCH")
                     results.append(result)
 
-            # Also trigger adapter's own kill switch (catches anything we missed)
-            adapter_results = self._adapter.kill_switch()
+            # Never issue account-wide exits or retry uncertain fills blindly.
+            adapter_results = []
 
             return {
                 "halted": True,
-                "positions_closed": len(results),
+                "positions_closed": sum(r.get("action") == "executed" for r in results),
+                "positions_remaining": len(self.open_positions),
+                "results": results,
                 "adapter_exits": len(adapter_results),
                 "daily_pnl": self._daily_pnl,
             }
@@ -411,6 +441,8 @@ class OrderManager:
     def resume(self) -> dict:
         """Resume trading after a halt (manual action)."""
         with self._lock:
+            if self._daily_pnl <= self._max_daily_loss:
+                return {"halted": True, "reason": "Daily loss limit reached"}
             self._halted = False
             self._halt_reason = ""
             logger.info("Trading RESUMED")
