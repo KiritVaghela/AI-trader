@@ -87,3 +87,92 @@ class KiteMarketDataAdapter:
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.tz_convert(IST).dt.tz_localize(None)
         frame["symbol"] = symbol
         return frame.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+
+
+    def stream(self, symbols, callback):
+        """Start a read-only stream for explicitly resolved instruments.
+
+        Naive KiteTicker timestamps follow the process timezone; convert
+        them to IST before handing them to the existing collector.
+        """
+        from kiteconnect import KiteTicker
+        import threading
+        if getattr(self, "_ticker", None) is not None:
+            raise RuntimeError("Stream already started")
+        if not symbols:
+            raise ValueError("No instruments to subscribe")
+        now = datetime.now(IST)
+        mapping = {self.resolve_token(symbol, now): symbol for symbol in symbols}
+        if len(mapping) != len(symbols):
+            raise ValueError("Duplicate instrument subscriptions")
+        key, token = os.getenv("KITE_API_KEY"), os.getenv("KITE_ACCESS_TOKEN")
+        if not key or not token:
+            raise ValueError("Kite streaming credentials missing")
+        ticker = KiteTicker(key, token)
+        ready = threading.Event()
+        previous_volume = {}
+        self._ws_connected = False
+
+        def on_connect(ws, response):
+            ws.subscribe(list(mapping))
+            ws.set_mode(ws.MODE_FULL, list(mapping))
+            self._ws_connected = True
+            ready.set()
+
+        def on_close(ws, code, reason):
+            self._ws_connected = False
+
+        def on_ticks(ws, ticks):
+            for tick in ticks:
+                instrument = tick.get("instrument_token")
+                if instrument not in mapping:
+                    continue
+                timestamp = tick.get("exchange_timestamp")
+                price = tick.get("last_price")
+                if timestamp is None or not price or price <= 0:
+                    continue
+                timestamp = timestamp.astimezone(IST).replace(tzinfo=None)
+                total = tick.get("volume_traded")
+                prior = previous_volume.get(instrument)
+                volume = max(0, total - prior) if total is not None and prior is not None else 0
+                if total is not None:
+                    previous_volume[instrument] = total
+                depth = tick.get("depth") or {}
+                bid = (depth.get("buy") or [{}])[0]
+                ask = (depth.get("sell") or [{}])[0]
+                ohlc = tick.get("ohlc") or {}
+                callback({
+                    "symbol": mapping[instrument], "symbol_id": instrument,
+                    "timestamp": timestamp, "price": price, "volume": volume,
+                    "total_volume": total or 0, "oi": tick.get("oi", 0),
+                    "atp": tick.get("average_traded_price", 0),
+                    "open": ohlc.get("open", 0), "high": ohlc.get("high", 0),
+                    "low": ohlc.get("low", 0), "prev_close": ohlc.get("close", 0),
+                    "bid_price": bid.get("price", 0), "bid_qty": bid.get("quantity", 0),
+                    "ask_price": ask.get("price", 0), "ask_qty": ask.get("quantity", 0),
+                })
+
+        ticker.on_connect = on_connect
+        ticker.on_close = on_close
+        ticker.on_ticks = on_ticks
+        self._ticker = ticker
+        try:
+            ticker.connect(threaded=True)
+            if not ready.wait(15):
+                raise TimeoutError("Kite WebSocket connection timed out")
+        except Exception:
+            self.disconnect()
+            raise
+
+    def disconnect(self):
+        ticker = getattr(self, "_ticker", None)
+        if ticker is not None:
+            try:
+                ticker.close()
+            finally:
+                self._ticker = None
+                self._ws_connected = False
+
+    @property
+    def is_ws_connected(self):
+        return getattr(self, "_ws_connected", False)
