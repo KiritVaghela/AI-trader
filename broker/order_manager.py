@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, date
 from typing import Optional
 from zoneinfo import ZoneInfo
+from broker.session_calendar import entry_open, exit_due
 
 from broker.base_adapter import (
     BrokerAdapter,
@@ -364,7 +365,7 @@ class OrderManager:
             if self._store is None or self._persistence_failed:
                 return {"action": "rejected", "reason": "Persistent state unavailable"}
             now = datetime.now(ZoneInfo("Asia/Kolkata"))
-            if now.weekday() >= 5 or not 555 <= now.hour * 60 + now.minute < 915:
+            if not entry_open(now):
                 return {"action": "rejected", "reason": "Outside entry window"}
             self.reset_daily()
             if self._persistence_failed or self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
@@ -396,7 +397,7 @@ class OrderManager:
                     current = datetime.now(ZoneInfo("Asia/Kolkata"))
                     if stamp.tzinfo is None or not 0 <= (current - stamp).total_seconds() <= 30:
                         raise ValueError("Stale quote")
-                    if current.weekday() >= 5 or not 555 <= current.hour * 60 + current.minute < 915:
+                    if not entry_open(current):
                         return {"action": "rejected", "reason": "Outside entry window"}
                 except (KeyError, ValueError, TypeError, OverflowError):
                     return {"action": "rejected", "reason": "Missing or stale execution quote"}
@@ -665,7 +666,7 @@ class OrderManager:
 
                 if self._emergency:
                     self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH")
-                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and datetime.now(ZoneInfo("Asia/Kolkata")).hour * 60 + datetime.now(ZoneInfo("Asia/Kolkata")).minute >= 915:
+                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and exit_due(datetime.now(ZoneInfo("Asia/Kolkata"))):
                     self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT")
                 elif current_price <= pos.sl_price:
                     self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
