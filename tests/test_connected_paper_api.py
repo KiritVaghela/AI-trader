@@ -10,6 +10,7 @@ def api(monkeypatch):
     monkeypatch.setenv("OFFLINE_SANDBOX", "1")
     from backend import app as backend
     monkeypatch.setattr(backend, "_paper_master_cache", None)
+    monkeypatch.setattr(backend, "_broker_rate_buckets", {})
     monkeypatch.setenv("OFFLINE_SANDBOX", "0")
     monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
     monkeypatch.setenv("ENABLE_CONNECTED_PAPER_ENTRY", "1")
@@ -171,3 +172,40 @@ def test_discovery_master_cache(api):
     for underlying in ("NIFTY", "BANKNIFTY"):
         assert api[0].get("/api/broker/paper/instruments?q=" + underlying).status_code == 200
     api[2].return_value.instruments.assert_called_once_with("NFO")
+
+
+def test_untrusted_origin_blocked(api):
+    response = api[0].post("/api/broker/paper/enter",
+        json={"symbol":"NFO:TESTCE","lots":1},
+        headers={"Origin":"https://untrusted.example","Idempotency-Key":"test"})
+    assert response.status_code == 403
+    api[2].assert_not_called()
+
+
+def test_cross_site_request_blocked(api):
+    response = api[0].get("/api/broker/paper/spot?underlying=NIFTY",
+                          headers={"Sec-Fetch-Site":"cross-site"})
+    assert response.status_code == 403
+    api[2].assert_not_called()
+
+
+def test_non_json_broker_post_blocked(api):
+    response = api[0].post("/api/broker/paper/enter", data="symbol=NFO:TESTCE")
+    assert response.status_code == 415
+    api[2].assert_not_called()
+
+
+def test_local_origin_allowed(api):
+    response = api[0].post("/api/broker/paper/enter",
+        json={"symbol":"NFO:TESTCE","lots":1},
+        headers={"Origin":"http://localhost:3000","Idempotency-Key":"test"})
+    assert response.status_code == 201
+
+
+def test_instrument_request_budget(api):
+    api[2].return_value.instruments.return_value = []
+    for _ in range(12):
+        assert api[0].get("/api/broker/paper/instruments?q=NIFTY").status_code == 200
+    response = api[0].get("/api/broker/paper/instruments?q=NIFTY")
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "60"
