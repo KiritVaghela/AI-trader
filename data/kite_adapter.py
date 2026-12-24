@@ -123,14 +123,16 @@ class KiteMarketDataAdapter:
         if not key or not token:
             raise ValueError("Kite streaming credentials missing")
         ticker = KiteTicker(key, token)
+        self._stream_mapping = mapping
         ready = threading.Event()
         previous_volume = {}
         self._ws_connected = False
 
         def on_connect(ws, response):
             previous_volume.clear()
-            ws.subscribe(list(mapping))
-            ws.set_mode(ws.MODE_FULL, list(mapping))
+            tokens = list(mapping)
+            ws.subscribe(tokens)
+            ws.set_mode(ws.MODE_FULL, tokens)
             self._ws_connected = True
             ready.set()
 
@@ -191,3 +193,36 @@ class KiteMarketDataAdapter:
     @property
     def is_ws_connected(self):
         return getattr(self, "_ws_connected", False)
+
+
+    def fetch_last_n_bars(self, symbol, n=1, interval="1min"):
+        now = datetime.now(IST)
+        start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        if now < start:
+            return pd.DataFrame()
+        return self.fetch_historical_bars(symbol, start, now, interval).tail(n)
+
+    def option_symbols(self, index_price, gap=50, radius=3):
+        today = datetime.now(IST).date()
+        options = [i for i in self.instruments("NFO")
+                   if i["name"] == "NIFTY" and i["instrument_type"] in ("CE", "PE")
+                   and i["expiry"] >= today]
+        if not options:
+            raise LookupError("No active NIFTY options")
+        expiry = min(i["expiry"] for i in options)
+        atm = round(index_price / gap) * gap
+        return [f"NIFTY{expiry:%y%m%d}{int(i['strike'])}{i['instrument_type']}"
+                for i in sorted(options, key=lambda x: (x["strike"], x["instrument_type"]))
+                if i["expiry"] == expiry and abs(i["strike"] - atm) <= radius * gap]
+
+    def add_stream_symbols(self, symbols):
+        if not self.is_ws_connected:
+            raise RuntimeError("Kite stream disconnected")
+        now = datetime.now(IST)
+        additions = {self.resolve_token(s, now): s for s in symbols}
+        for token, symbol in additions.items():
+            if token in self._stream_mapping and self._stream_mapping[token] != symbol:
+                raise ValueError("Conflicting instrument aliases")
+        self._stream_mapping.update(additions)
+        self._ticker.subscribe(list(additions))
+        self._ticker.set_mode(self._ticker.MODE_FULL, list(additions))
