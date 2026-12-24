@@ -16,6 +16,7 @@ assert c["services"]["backend"]["environment"]["ENABLE_CONNECTED_PAPER_ENTRY"]==
 print("Connected configuration isolation: PASS")
 '
 docker compose -f compose.yaml build backend dashboard
+printf 'FROM ai-trader-backend\nRUN python -m pip install pytest\n' | docker build -t ai-trader-phase9-test -
 docker run --rm --network none --entrypoint sh \
   -e OFFLINE_SANDBOX=1 -e TRADE_MODE=paper -e CONNECTED_PAPER_ONLY=0 \
-  ai-trader-backend -c 'python -m pytest tests/test_execution_safety.py tests/test_kite_market_data.py tests/test_paper_recovery.py tests/test_connected_paper_api.py tests/test_session_calendar.py -v'
+  ai-trader-phase9-test -c 'python -m pytest tests/test_execution_safety.py tests/test_kite_market_data.py tests/test_paper_recovery.py tests/test_connected_paper_api.py tests/test_session_calendar.py -v'
