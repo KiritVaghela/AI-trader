@@ -18,12 +18,27 @@ services:
     networks: [offline]
   backend:
     build: .
+    init: true
     environment:
       DB_HOST: db
       DB_PORT: "5432"
       DB_NAME: trading
       DB_USER: trader
       DB_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      OFFLINE_SANDBOX: "1"
+      INITIAL_CAPITAL: "${INITIAL_CAPITAL:-50000}"
+      RISK_PER_TRADE: "${RISK_PER_TRADE:-0.01}"
+      MAX_TRADES_PER_DAY: "${MAX_TRADES_PER_DAY:-5}"
+      MAX_DAILY_LOSS: "${MAX_DAILY_LOSS:--5000}"
+      MAX_CONCURRENT_POSITIONS: "${MAX_CONCURRENT_POSITIONS:-1}"
+      SCORE_THRESHOLD: "${SCORE_THRESHOLD:-0.6}"
+      ATM_RANGE: "${ATM_RANGE:-3}"
+      MAX_SYMBOLS: "${MAX_SYMBOLS:-50}"
+      MODEL_DIR: /app/models/saved
+      MACRO_MODEL_PATH: "${MACRO_MODEL_PATH:-/app/models/saved/macro_model.pkl}"
+      MICRO_MODEL_PATH: "${MICRO_MODEL_PATH:-/app/models/saved/micro_model.pkl}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      LOG_DIR: /app/logs
       TRADE_MODE: paper
       ORDER_CONFIRMATION: manual
       KITE_API_KEY: ""
