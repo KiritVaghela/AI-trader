@@ -30,7 +30,9 @@ class SpreadLedger:
         with self.engine.begin() as c:
             c.execute(text("SELECT pg_advisory_xact_lock(711011)"))
             c.execute(text("LOCK TABLE experimental_paper_spreads IN EXCLUSIVE MODE"))
-            state=c.execute(text("SELECT payload FROM connected_paper_state WHERE state_id = 'kite-paper'")).scalar_one_or_none()
+            state=None
+            if c.execute(text("SELECT to_regclass('connected_paper_state')")).scalar_one() is not None:
+                state=c.execute(text("SELECT payload FROM connected_paper_state WHERE state_id = 'kite-paper'")).scalar_one_or_none()
             if state is not None:
                 raise RuntimeError("Spread ledger cannot coexist with connected paper portfolio")
             existing=c.execute(text("SELECT payload FROM experimental_paper_spreads WHERE request_id=:key"),{"key":key}).scalar_one_or_none()
