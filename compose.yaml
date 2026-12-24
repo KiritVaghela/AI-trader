@@ -2,14 +2,16 @@ services:
   db:
     image: timescale/timescaledb:latest-pg17
     environment:
-      POSTGRES_DB: trading
-      POSTGRES_USER: trader
-      POSTGRES_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      PGUSER: ${DB_USER:-trader}
+      PGDATABASE: ${DB_NAME:-trading}
+      POSTGRES_DB: ${DB_NAME:-trading}
+      POSTGRES_USER: ${DB_USER:-trader}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
     volumes:
       - db_data:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U trader -d trading && psql -U trader -d trading -tAc \"SELECT count(*) FROM pg_extension WHERE extname='timescaledb'\" | grep -qx 1 && psql -U trader -d trading -tAc \"SELECT to_regclass('public.daily_performance') IS NOT NULL\" | grep -qx t"]
+      test: ["CMD-SHELL", "pg_isready && psql -tAc \"SELECT count(*) FROM pg_extension WHERE extname='timescaledb'\" | grep -qx 1 && psql -tAc \"SELECT to_regclass('public.daily_performance') IS NOT NULL\" | grep -qx t"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -18,12 +20,27 @@ services:
     networks: [offline]
   backend:
     build: .
+    init: true
     environment:
       DB_HOST: db
       DB_PORT: "5432"
-      DB_NAME: trading
-      DB_USER: trader
-      DB_PASSWORD: ${DOCKER_DB_PASSWORD:?Set DOCKER_DB_PASSWORD in .env.docker}
+      DB_NAME: ${DB_NAME:-trading}
+      DB_USER: ${DB_USER:-trader}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      OFFLINE_SANDBOX: "1"
+      INITIAL_CAPITAL: "${INITIAL_CAPITAL:-50000}"
+      RISK_PER_TRADE: "${RISK_PER_TRADE:-0.01}"
+      MAX_TRADES_PER_DAY: "${MAX_TRADES_PER_DAY:-5}"
+      MAX_DAILY_LOSS: "${MAX_DAILY_LOSS:--5000}"
+      MAX_CONCURRENT_POSITIONS: "${MAX_CONCURRENT_POSITIONS:-1}"
+      SCORE_THRESHOLD: "${SCORE_THRESHOLD:-0.6}"
+      ATM_RANGE: "${ATM_RANGE:-3}"
+      MAX_SYMBOLS: "${MAX_SYMBOLS:-50}"
+      MODEL_DIR: /app/models/saved
+      MACRO_MODEL_PATH: "${MACRO_MODEL_PATH:-/app/models/saved/macro_model.pkl}"
+      MICRO_MODEL_PATH: "${MICRO_MODEL_PATH:-/app/models/saved/micro_model.pkl}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      LOG_DIR: /app/logs
       TRADE_MODE: paper
       ORDER_CONFIRMATION: manual
       KITE_API_KEY: ""

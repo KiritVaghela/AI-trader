@@ -44,31 +44,35 @@ If on another branch, preserve local changes before switching. After the PR is m
 
 ## 4. Local configuration
 
+Existing Docker users: migrate first using the instructions below; do not generate a new database password for an existing volume.
+
 From the repository root:
 
 ```bash
 umask 077
-test -e .env.docker || printf 'DOCKER_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env.docker
-chmod 600 .env.docker
-docker compose --env-file .env.docker config --quiet
+if [ ! -e .env ]; then
+  sed "s/^DB_PASSWORD=$/DB_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env
+fi
+chmod 600 .env
+docker compose --env-file .env config --quiet
 echo $?
 ```
 
-Expected exit code 0. Do not print or commit the password. Keep the existing file when restarting: changing the password does not automatically change the database role in an existing volume. Native .env is separate. Compose explicitly selects paper mode, manual confirmation and blank broker/data credentials.
+Expected exit code 0. Do not print or commit the password. Keep the existing file when restarting: changing the password does not automatically change the database role in an existing volume. Native execution uses the same .env. Compose explicitly selects paper mode, manual confirmation and blank broker/data credentials.
 
 ## 5. First installation — database
 
 ```bash
-docker compose --env-file .env.docker pull db
-docker compose --env-file .env.docker up -d db
-docker compose --env-file .env.docker ps
-docker compose --env-file .env.docker logs --tail=100 db
+docker compose --env-file .env pull db
+docker compose --env-file .env up -d db
+docker compose --env-file .env ps
+docker compose --env-file .env logs --tail=100 db
 ```
 
 Wait for healthy status. Initial shutdown/restart during TimescaleDB tuning is normal if the final log reports ready to accept connections.
 
 ```bash
-docker compose --env-file .env.docker exec -T db psql -U trader -d trading \
+docker compose --env-file .env exec -T db psql -U trader -d trading \
   -c "SELECT version();" \
   -c "SELECT extversion FROM pg_extension WHERE extname='timescaledb';" \
   -c "SELECT hypertable_name FROM timescaledb_information.hypertables;"
@@ -79,10 +83,10 @@ Verified PostgreSQL 17.12, TimescaleDB 2.32.3 and seven hypertables: tick_data, 
 ## 6. Build and start backend and gateway
 
 ```bash
-docker compose --env-file .env.docker build backend
-docker compose --env-file .env.docker up -d backend gateway
-docker compose --env-file .env.docker ps
-docker compose --env-file .env.docker logs --tail=100 backend
+docker compose --env-file .env build backend
+docker compose --env-file .env up -d backend gateway
+docker compose --env-file .env ps
+docker compose --env-file .env logs --tail=100 backend
 curl --max-time 10 -i http://127.0.0.1:5050/api/broker/status
 ```
 
@@ -91,10 +95,10 @@ Initial backend build took 288 seconds on the tested Mac. The Dockerfile install
 ## 7. Build and start dashboard
 
 ```bash
-docker compose --env-file .env.docker build dashboard
-docker compose --env-file .env.docker up -d dashboard
-docker compose --env-file .env.docker ps
-docker compose --env-file .env.docker logs --tail=100 dashboard
+docker compose --env-file .env build dashboard
+docker compose --env-file .env up -d dashboard
+docker compose --env-file .env ps
+docker compose --env-file .env logs --tail=100 dashboard
 curl --max-time 10 -i http://127.0.0.1:3000/api/broker/status
 open http://localhost:3000
 ```
@@ -117,7 +121,7 @@ Mac localhost:3000 and :5050 -> Nginx gateway -> Next.js and Flask on the intern
 bash scripts/docker-smoke-test.sh
 docker stats --no-stream
 docker network inspect ai-trader_offline --format 'Internal={{.Internal}}'
-docker compose --env-file .env.docker exec -T backend ps -eo pid,ppid,args
+docker compose --env-file .env exec -T backend ps -eo pid,ppid,args
 ```
 
 Smoke checks passed on 24 December 2026: TimescaleDB extension, CPU ML imports and tensor conversion, both broker status endpoints. Internal=true. Screenshot confirmed dashboard rendering in TEST mode. Broker status: connected simulated Paper, manual confirmation, zero open positions/trades, daily P&L zero, maximum concurrent positions 1, maximum daily loss -5000 INR (existing application defaults, not a recommended risk policy).
@@ -148,28 +152,28 @@ The script checks Docker and Compose configuration, preserves volumes and prints
 
 ```bash
 cd ~/AI-trader
-docker compose --env-file .env.docker up -d
-docker compose --env-file .env.docker ps
+docker compose --env-file .env up -d
+docker compose --env-file .env ps
 open http://localhost:3000
 ```
 
 Stop, restart or remove containers while retaining named volumes:
 
 ```bash
-docker compose --env-file .env.docker stop
+docker compose --env-file .env stop
 # Alternatively restart running services:
-docker compose --env-file .env.docker restart
+docker compose --env-file .env restart
 # Alternatively remove containers/network (retains named volumes):
-docker compose --env-file .env.docker down
+docker compose --env-file .env down
 ```
 
 After pulling code changes, rebuild affected images and recreate services:
 
 ```bash
 git pull --ff-only
-docker compose --env-file .env.docker build backend
-docker compose --env-file .env.docker build dashboard
-docker compose --env-file .env.docker up -d
+docker compose --env-file .env build backend
+docker compose --env-file .env build dashboard
+docker compose --env-file .env up -d
 bash scripts/docker-smoke-test.sh
 ```
 
@@ -190,3 +194,15 @@ Never use down -v or prune volumes to troubleshoot unless intentional data delet
 ## 12. Outstanding validation and limitations
 
 Duplicate collector launches were observed at startup, followed by a defunct Python child process. Offline collector disabling, subprocess lifecycle fixes, server-side paper-only enforcement and paper isolation tests remain pending. The LIVE control is visible but must not be used in this sandbox. Real market data, trained models, backtests, actual paper order lifecycle, outbound network blocking and load performance have not been verified. Existing history log reported 11 closed test trades; provenance not established. Flask development server is local-only. Image tags are mutable and transitive dependencies are not fully locked; the observed versions are evidence, not reproducibility guarantees. PR #1 remains open pending remaining validation.
+
+## 13. Expanded Docker configuration (pending validation)
+
+Use the same root .env for Docker and native execution. See .env.example for supported settings. Keep the existing database password; do not overwrite the environment file. Trading parameters and log level are passed through Compose. Model and log directories are fixed to persistent mount paths; individual model paths can be overridden. MAX_DAILY_LOSS is a signed INR threshold (default -5000), not 0.05. Existing native configurations using a positive value must be corrected before startup.
+
+KITE_* and TRUEDATA_* are reserved placeholders only; Compose deliberately passes empty credentials, including ZERODHA_* execution credentials. The existing collector uses TrueData, not Kite. Connected paper mode requires a separate data adapter, token generation and storage, restricted egress, and tests proving no broker order calls. Do not populate credentials yet. TRADE_MODE and ORDER_CONFIRMATION remain fixed to paper/manual in Compose. OFFLINE_SANDBOX disables automatic collector startup and rejects non-paper OrderManager initialization. Docker init handles orphaned children; this does not resolve all collector lifecycle races in connected mode.
+
+After updating configuration, rebuild backend and recreate it using docker compose --env-file .env up -d --build backend. Run the smoke tests. These changes have not yet been validated on the Mac.
+
+## 14. Migrate from the previous Docker environment file
+
+Before starting this revision, preserve the existing .env.docker privately. If .env does not exist, create it from .env.example and copy the existing DOCKER_DB_PASSWORD value into DB_PASSWORD without printing it. If .env already exists, edit it in place; preserve any native credentials. Set DB_USER=trader and DB_NAME=trading for the existing Docker volume, and use its original password. Do not overwrite an existing .env or delete the old file until the smoke test succeeds. Keep both files ignored by Git during migration. Docker uses the shared database identity; changing it does not migrate an initialized PostgreSQL volume. Native database access requires a matching native database role and password. Offline Compose still explicitly blanks all market-data and execution credentials. 

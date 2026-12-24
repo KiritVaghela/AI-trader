@@ -47,7 +47,8 @@ from config.settings import (
     MARKET_OPEN_HOUR, MARKET_OPEN_MINUTE,
     MARKET_CLOSE_HOUR, MARKET_CLOSE_MINUTE,
 )
-from data.truedata_adapter import TrueDataAdapter
+from data.market_data_provider import create_market_data_provider
+from data.kite_adapter import KiteMarketDataAdapter
 from data.tick_collector import TickCollector
 from database.db import write_df, upsert_candles, read_sql, get_engine
 from utils.logger import get_logger
@@ -67,7 +68,7 @@ logging.getLogger().addHandler(file_handler)
 logger = get_logger("auto_collector")
 
 # ── Globals ──────────────────────────────────────────────────────────────────
-td: TrueDataAdapter = None
+td = None
 collector: TickCollector = None
 candle_buffer: dict = {}   # symbol -> list of ticks for current minute
 last_minute: dict = {}     # symbol -> last completed minute timestamp
@@ -92,7 +93,9 @@ def _atexit_cleanup():
     global running
     running = False
     try:
-        if td and hasattr(td, '_ws_connected') and td._ws_connected:
+        if isinstance(td, KiteMarketDataAdapter):
+            td.disconnect()
+        elif td and hasattr(td, '_ws_connected') and td._ws_connected:
             logger.info("atexit: disconnecting WebSocket...")
             td.ws_stop_streaming()
             td.ws_disconnect()
@@ -246,6 +249,10 @@ def on_tick(tick: dict):
             "bid": bid,
             "ask": ask,
             "ts": datetime.now().isoformat(),
+            "exchange_ts": pd.Timestamp(tick["timestamp"]).isoformat(),
+            "provider": os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower(),
+            "raw_bid": tick.get("bid_price", 0),
+            "raw_ask": tick.get("ask_price", 0),
         }
         live_price_cache[symbol] = entry
 
@@ -313,11 +320,12 @@ def main():
         return
 
     # ── Initialize TrueData ──────────────────────────────────────────────
-    td = TrueDataAdapter()
+    td = create_market_data_provider()
+    kite_mode = isinstance(td, KiteMarketDataAdapter)
     if not td.authenticate():
-        logger.error("TrueData authentication failed. Check credentials.")
+        logger.error("Market data authentication failed. Check credentials.")
         return
-    logger.info("TrueData authenticated.")
+    logger.info("Market data provider authenticated.")
 
     # ── Initialize tick collector ────────────────────────────────────────
     collector = TickCollector(buffer_size=200)
@@ -325,7 +333,11 @@ def main():
     if args.test:
         # Quick connection test
         logger.info("Testing WebSocket connection...")
-        if td.ws_connect():
+        if kite_mode:
+            td.stream(["NIFTY-I"], lambda tick: None)
+            td.disconnect()
+            logger.info("Kite WebSocket connection successful!")
+        elif td.ws_connect():
             logger.info("WebSocket connection successful!")
             td.ws_disconnect()
         else:
@@ -343,6 +355,9 @@ def main():
     last_bars = td.fetch_last_n_bars("NIFTY-I", n=1, interval="1min")
     if not last_bars.empty:
         current_price = float(last_bars.iloc[-1]["close"])
+    elif kite_mode:
+        logger.error("No current futures candles; refusing guessed ATM")
+        return
     else:
         # Fallback: use last known price from DB
         db_price = read_sql(
@@ -371,7 +386,8 @@ def main():
             subscribe_symbols.append(futures_sym)
 
     # ATM options
-    option_symbols = get_option_symbols_for_today(current_price)
+    option_symbols = (td.option_symbols(current_price, STRIKE_GAP.get("NIFTY", 50), ATM_RANGE)
+                      if kite_mode else get_option_symbols_for_today(current_price))
     subscribe_symbols.extend(option_symbols)
 
     # Respect max symbol limit
@@ -382,12 +398,13 @@ def main():
     logger.info(f"Subscribing to {len(subscribe_symbols)} symbols")
 
     # ── Connect WebSocket ────────────────────────────────────────────────
-    if not td.ws_connect():
+    if not kite_mode and not td.ws_connect():
         logger.error("WebSocket connection failed. Exiting.")
         return
 
     # Subscribe
-    td.ws_subscribe(subscribe_symbols)
+    if not kite_mode:
+        td.ws_subscribe(subscribe_symbols)
 
     # Start streaming with our tick handler
     def combined_handler(tick):
@@ -395,7 +412,10 @@ def main():
         collector.on_tick(tick)
         on_tick(tick)
 
-    td.ws_start_streaming(combined_handler)
+    if kite_mode:
+        td.stream(subscribe_symbols, combined_handler)
+    else:
+        td.ws_start_streaming(combined_handler)
 
     # Start background thread to flush live price cache to disk every second
     cache_thread = threading.Thread(target=_flush_price_cache, daemon=True)
@@ -429,14 +449,22 @@ def main():
             if live_price > 0:
                 new_atm = round(live_price / 50) * 50
                 if abs(new_atm - subscribed_atm) >= 100:
-                    new_opt_symbols = get_option_symbols_for_today(live_price)
+                    new_opt_symbols = (td.option_symbols(live_price, STRIKE_GAP.get("NIFTY", 50), ATM_RANGE)
+                                       if kite_mode else get_option_symbols_for_today(live_price))
                     to_add = [s for s in new_opt_symbols if s not in subscribed_symbols_set]
                     if to_add:
                         logger.info(
                             f"NIFTY ATM drifted {subscribed_atm} → {new_atm} "
                             f"(live={live_price:.1f}). Adding {len(to_add)} new symbols: {to_add}"
                         )
-                        td.ws_subscribe(to_add)
+                        if kite_mode:
+                            to_add = to_add[:max(0, MAX_SYMBOLS - len(subscribed_symbols_set))]
+                            if to_add and td.is_ws_connected:
+                                td.add_stream_symbols(to_add)
+                            else:
+                                to_add = []
+                        else:
+                            td.ws_subscribe(to_add)
                         subscribed_symbols_set.update(to_add)
                         subscribed_atm = new_atm
             last_atm_check = time.time()
@@ -451,6 +479,9 @@ def main():
                 f"No ticks for {secs_since_tick:.0f}s — force-closing socket; "
                 "stream loop will auto-reconnect."
             )
+            if kite_mode:
+                logger.error("Kite tick watchdog expired; stopping collector for supervised restart")
+                break
             try:
                 if td._ws:
                     td._ws.close()
@@ -472,8 +503,11 @@ def main():
     # ── Shutdown ─────────────────────────────────────────────────────────
     logger.info("Market closed. Shutting down...")
 
-    td.ws_stop_streaming()
-    td.ws_disconnect()
+    if kite_mode:
+        td.disconnect()
+    else:
+        td.ws_stop_streaming()
+        td.ws_disconnect()
 
     # Flush remaining data
     collector.flush()

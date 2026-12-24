@@ -46,7 +46,43 @@ from utils.logger import get_logger
 logger = get_logger("dashboard")
 
 app = Flask(__name__)
-CORS(app)  # Allow Next.js dev server on :3000
+# Local dashboard origins only; never trust arbitrary browser origins.
+_LOCAL_ORIGINS = {"http://localhost:3000", "http://127.0.0.1:3000",
+                  "http://localhost:5050", "http://127.0.0.1:5050"}
+CORS(app, origins=sorted(_LOCAL_ORIGINS))
+_broker_rate_lock = threading.Lock()
+_broker_rate_buckets = {}
+
+@app.before_request
+def protect_connected_broker_api():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or not request.path.startswith("/api/broker/"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin and origin not in _LOCAL_ORIGINS:
+        return jsonify({"error": "Untrusted browser origin"}), 403
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"error": "Cross-site broker request blocked"}), 403
+    if request.path in ("/api/broker/auth/login_url", "/api/broker/auth/callback", "/api/broker/connect"):
+        return jsonify({"error": "Broker authentication and connection changes disabled in connected paper"}), 409
+    if request.method == "POST" and not request.is_json:
+        return jsonify({"error": "JSON content type required"}), 415
+    # Global per-process budgets deliberately avoid trusting forwarded IP headers.
+    # Emergency exit and kill are exempt from throttling.
+    if request.path in ("/api/broker/exit", "/api/broker/kill") or request.method == "OPTIONS":
+        return None
+    limits = {"/api/broker/paper/instruments": 12, "/api/broker/paper/spot": 30,
+              "/api/broker/paper/quote": 30, "/api/broker/paper/preview": 20,
+              "/api/broker/paper/enter": 12}
+    if request.path not in limits:
+        return None
+    now = time.monotonic()
+    with _broker_rate_lock:
+        bucket = [t for t in _broker_rate_buckets.get(request.path, []) if now - t < 60]
+        if len(bucket) >= limits[request.path]:
+            return jsonify({"error": "Broker API rate limit exceeded"}), 429, {"Retry-After": "60"}
+        bucket.append(now)
+        _broker_rate_buckets[request.path] = bucket
+    return None
 
 # ── Global State ──────────────────────────────────────────────────────────────
 scanner_enabled = True      # Start/stop toggle for the background scanner
@@ -429,6 +465,16 @@ def initialize():
     # ── Startup backfill: fill today's missing candles from 9:15 to now ──────
     # Runs in a background thread so the server starts immediately.
     def _startup_backfill():
+        if os.getenv("OFFLINE_SANDBOX") == "1":
+            return
+        if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+            # Kite candle recovery is isolated from the legacy tick backfill.
+            from data.kite_backfill import backfill_current_session
+            try:
+                backfill_current_session()
+            except Exception as exc:
+                logger.warning("Kite startup backfill failed: %s", type(exc).__name__)
+            return
         try:
             if not _is_market_hours():
                 return
@@ -619,6 +665,10 @@ def _backfill_ticks_if_stale():
     appear that fast.
     """
     global _last_tick_backfill_run
+    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        return  # Kite cannot recover historical ticks.
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     if not _is_market_hours():
         return
     import time as _t
@@ -698,7 +748,7 @@ def _backfill_candles_if_stale():
        This handles the case where NIFTY moves significantly after market open
        and the new ATM strike was never subscribed by the tick collector.
     """
-    if not _is_market_hours():
+    if os.getenv("OFFLINE_SANDBOX") == "1" or not _is_market_hours():
         return
     try:
         stale = read_sql(
@@ -780,9 +830,59 @@ def _backfill_candles_if_stale():
         logger.warning(f"Backfill check failed: {e}")
 
 
+_kite_last_recovery = 0.0
+
+
+def _scan_kite_observation():
+    """Read-only scanner preview; never generates executable signals."""
+    global _kite_last_recovery
+    import time as clock
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    state["trade_suggestions"] = []
+    state["regime"] = "UNKNOWN"
+    state["status"] = "idle"
+    state["last_price"] = 0
+    if not market_open(now):
+        return
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    end = now.replace(second=0, microsecond=0)
+    if clock.monotonic() - _kite_last_recovery >= 300:
+        _kite_last_recovery = clock.monotonic()
+        try:
+            from data.kite_backfill import backfill_current_session
+            backfill_current_session(now)
+        except Exception as exc:
+            logger.warning("Kite recovery failed: %s", type(exc).__name__)
+    df = read_sql(
+        "SELECT timestamp, symbol, open, high, low, close, volume, vwap, oi "
+        "FROM minute_candles WHERE symbol = 'NIFTY-I' "
+        "AND timestamp >= :start AND timestamp < :end ORDER BY timestamp DESC LIMIT 300",
+        {"start": start, "end": end},
+    )
+    if df.empty:
+        return
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    age = (pd.Timestamp(now) - pd.to_datetime(df.iloc[-1]["timestamp"], utc=True)).total_seconds()
+    if not 0 <= age <= 180:
+        return
+    state["last_price"] = float(df.iloc[-1]["close"])
+    state["last_scan"] = now.strftime("%H:%M:%S")
+    state["scan_count"] += 1
+    # Regime/model inference remains gated until data provenance, volume,
+    # VWAP and feature parity are validated. No auto-entry in this path.
+
+
 def scan_market():
     """Run one scan cycle — compute features, check signals, score trades."""
     global state
+    if os.getenv("OFFLINE_SANDBOX") != "1" and os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        _scan_kite_observation()
+        return
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        state["trade_suggestions"] = []
+        state["status"] = "idle"
+        return
 
     # Only scan during market hours; clear suggestions outside market hours
     if not _is_market_hours():
@@ -1326,6 +1426,10 @@ def _run_end_of_day():
     2. Incremental model retrain with last 2 days of data
     """
     global _eod_done_date
+    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        return  # Keep legacy model retraining disabled until validation.
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     import subprocess as sp
 
     today = date.today().isoformat()
@@ -1972,12 +2076,37 @@ def _tick_monitor_loop():
     Runs only during market hours.
     """
     logger.info("Tick monitor thread started.")
+    kite_provider = None
     while True:
         try:
+            if os.getenv("OFFLINE_SANDBOX") == "1":
+                time.sleep(30)
+                continue
+            kite_mode = os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite"
             # Only run during ~9:00-15:35 IST
-            now = datetime.now()
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("Asia/Kolkata")) if kite_mode else datetime.now()
             if not (9 <= now.hour < 16):
                 time.sleep(30)
+                continue
+
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                if market_open(now):
+                    for managed in order_manager.open_positions:
+                        key = "managed:" + managed.symbol
+                        if time.monotonic() - _tick_monitor_rest_ts.get(key, -100) < 5:
+                            continue
+                        _tick_monitor_rest_ts[key] = time.monotonic()
+                        try:
+                            if kite_provider is None:
+                                from data.market_data_provider import create_market_data_provider
+                                kite_provider = create_market_data_provider("kite")
+                            bid = kite_provider.exit_quote(managed.symbol, quantity=managed.quantity, with_timestamp=True)
+                            if bid is not None:
+                                order_manager.check_sl_target(managed.symbol, bid["price"], quote_timestamp=bid["timestamp"])
+                        except Exception as exc:
+                            logger.warning("Managed paper quote unavailable: %s", type(exc).__name__)
+                time.sleep(1)
                 continue
 
             all_positions = paper_positions_by_mode.get("test", []) + paper_positions_by_mode.get("live", [])
@@ -1995,6 +2124,10 @@ def _tick_monitor_loop():
             except Exception:
                 pass
 
+            if kite_mode:
+                from data.live_price import fresh_kite_cache
+                cache = fresh_kite_cache(cache, now)
+
             for pos in open_positions:
                 sym = pos["symbol"]
                 live_price = None
@@ -2005,24 +2138,30 @@ def _tick_monitor_loop():
                     try:
                         ts_age = (datetime.now() - datetime.fromisoformat(ts_str)).total_seconds()
                     except Exception:
-                        ts_age = 0
-                    if ts_age < 120:  # only use if not stale
+                        ts_age = float("inf")
+                    if 0 <= ts_age < 120:  # only use if not stale
                         # Use BID price for exit/SL monitoring — we receive the bid when selling
                         bid = float(cache[sym].get("bid", 0) or 0)
                         ltp = float(cache[sym]["price"])
-                        live_price = bid if bid > 0 else ltp
+                        live_price = (float(cache[sym].get("raw_bid", 0)) or None) if kite_mode else (bid if bid > 0 else ltp)
 
                 # 2. Fallback: fetch last 1-min bar via TrueData REST (rate-limited to once per 60s per symbol)
                 if live_price is None:
                     last_rest = _tick_monitor_rest_ts.get(sym, 0)
                     if time.time() - last_rest >= 60:
+                        _tick_monitor_rest_ts[sym] = time.time()
                         try:
-                            from data.truedata_adapter import TrueDataAdapter as _TDA
-                            _td_fallback = _TDA()
-                            bars = _td_fallback.fetch_last_n_bars(sym, n=1, interval="1min")
-                            if not bars.empty:
-                                live_price = float(bars.iloc[-1]["close"])
-                                _tick_monitor_rest_ts[sym] = time.time()
+                            if kite_mode:
+                                if kite_provider is None:
+                                    from data.market_data_provider import create_market_data_provider
+                                    kite_provider = create_market_data_provider("kite")
+                                live_price = kite_provider.exit_quote(sym)
+                            else:
+                                from data.truedata_adapter import TrueDataAdapter as _TDA
+                                _td_fallback = _TDA()
+                                bars = _td_fallback.fetch_last_n_bars(sym, n=1, interval="1min")
+                                if not bars.empty:
+                                    live_price = float(bars.iloc[-1]["close"])
                         except Exception:
                             pass
 
@@ -2120,6 +2259,8 @@ def _tick_monitor_loop():
 def _ensure_tick_monitor():
     """Start the tick monitor thread if not already running."""
     global _tick_monitor_thread
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     if _tick_monitor_thread is None or not _tick_monitor_thread.is_alive():
         _tick_monitor_thread = threading.Thread(target=_tick_monitor_loop, daemon=True, name="tick_monitor")
         _tick_monitor_thread.start()
@@ -2169,6 +2310,8 @@ def _kill_stalled_collector():
 def _ensure_collector():
     """Auto-start collect_ticks.py if it's market hours and not delivering fresh prices."""
     global _collector_process
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     import subprocess
 
     now = datetime.now()
@@ -2204,6 +2347,8 @@ def _ensure_collector():
 @app.route("/api/paper/enter", methods=["POST"])
 def api_paper_enter():
     """Enter a paper trade from a suggestion."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use central broker execution; legacy entry disabled in connected paper"}), 409
     body = request.get_json(force=True)
     trade_mode = body.get("mode", "test")
     positions = _get_mode_positions(trade_mode)
@@ -2234,7 +2379,7 @@ def api_paper_enter():
         except Exception:
             pass
 
-    if not entry_premium:
+    if not entry_premium and os.getenv("OFFLINE_SANDBOX") != "1":
         # 2. Try TrueData REST for last 1 bar of the option
         try:
             from data.truedata_adapter import TrueDataAdapter
@@ -2321,6 +2466,8 @@ def api_paper_enter():
 @app.route("/api/paper/exit", methods=["POST"])
 def api_paper_exit():
     """Manually exit an open paper position."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use central broker execution; legacy exit disabled in connected paper"}), 409
     body = request.get_json(force=True)
     trade_mode = body.get("mode", "test")
     positions = _get_mode_positions(trade_mode)
@@ -2347,6 +2494,8 @@ def api_paper_exit():
 @app.route("/api/paper/positions")
 def api_paper_positions():
     """Return all paper positions with live P&L update for open ones."""
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Use /api/broker/status for connected paper positions"}), 409
     positions = _get_mode_positions()
     current_price = state.get("last_price", 0)
 
@@ -2370,7 +2519,7 @@ def api_paper_positions():
 
     # 2. For symbols not found in cache, fall back to TrueData REST
     missing = [s for s in open_symbols if s not in live_prices]
-    if missing:
+    if missing and os.getenv("OFFLINE_SANDBOX") != "1":
         try:
             from data.truedata_adapter import TrueDataAdapter
             _td = TrueDataAdapter()
@@ -3184,11 +3333,226 @@ def api_broker_reconcile():
     return jsonify(order_manager.reconcile())
 
 
+# Discovery cache only; execution preparation still resolves instruments independently.
+from broker.session_calendar import entry_open, market_open
+from threading import Lock as _PaperMasterLock
+from time import monotonic as _paper_monotonic
+_paper_master_lock = _PaperMasterLock()
+_paper_master_cache = None
+
+def _paper_discovery_master(provider, today):
+    global _paper_master_cache
+    with _paper_master_lock:
+        now = _paper_monotonic()
+        if (_paper_master_cache is None or _paper_master_cache[0] != today
+                or now - _paper_master_cache[1] >= 300):
+            rows = provider.instruments("NFO")
+            _paper_master_cache = (today, _paper_monotonic(), rows)
+        return _paper_master_cache[2]
+
+
+@app.route("/api/broker/paper/spot")
+def api_connected_paper_spot():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    underlying = request.args.get("underlying", "").strip().upper()
+    symbols = {"NIFTY": "NSE:NIFTY 50", "BANKNIFTY": "NSE:NIFTY BANK",
+               "FINNIFTY": "NSE:NIFTY FIN SERVICE", "MIDCPNIFTY": "NSE:NIFTY MID SELECT",
+               "NIFTYNXT50": "NSE:NIFTY NEXT 50"}
+    symbol = symbols.get(underlying)
+    if symbol is None:
+        return jsonify({"error": "Unsupported underlying"}), 400
+    try:
+        import math
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        quote = create_market_data_provider("kite").quotes([symbol]).get(symbol, {})
+        price = float(quote.get("last_price", 0))
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("Invalid spot price")
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        stamp = quote.get("timestamp")
+        if isinstance(stamp, datetime):
+            stamp = stamp.replace(tzinfo=now.tzinfo) if stamp.tzinfo is None else stamp.astimezone(now.tzinfo)
+            fresh = 0 <= (now - stamp).total_seconds() <= 30
+        else:
+            stamp, fresh = None, False
+        return jsonify({"underlying": underlying, "price": price,
+                        "timestamp": stamp.isoformat() if stamp else None, "fresh": fresh,
+                        "market_open": market_open(now)})
+    except Exception as exc:
+        logger.warning("Spot quote failed: %s", type(exc).__name__)
+        return jsonify({"error": "Spot quote unavailable"}), 503
+
+
+@app.route("/api/broker/paper/instruments")
+def api_connected_paper_instruments():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    query = request.args.get("q", "").strip().upper()
+    if not 3 <= len(query) <= 80:
+        return jsonify({"error": "Search requires 3 to 80 characters"}), 400
+    try:
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        provider = create_market_data_provider("kite")
+        rows = [{"symbol": "NFO:" + i["tradingsymbol"], "underlying": i["name"],
+                 "expiry": i["expiry"].isoformat(), "strike": i["strike"],
+                 "side": i["instrument_type"], "lot_size": int(i["lot_size"])}
+                for i in _paper_discovery_master(provider, today)
+                if i["instrument_type"] in ("CE", "PE") and i["expiry"] >= today
+                and (query == i["name"].upper() or query == ("NFO:" + i["tradingsymbol"]).upper())]
+        rows.sort(key=lambda i: (i["expiry"], i["underlying"], i["strike"], i["side"]))
+        return jsonify({"instruments": rows, "truncated": False})
+    except Exception as exc:
+        logger.warning("Instrument search failed: %s", type(exc).__name__)
+        return jsonify({"error": "Instrument master unavailable"}), 503
+
+
+@app.route("/api/broker/paper/quote")
+def api_connected_paper_quote():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    symbol = request.args.get("symbol", "")
+    if not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80:
+        return jsonify({"error": "Invalid symbol"}), 400
+    try:
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        import math
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        provider = create_market_data_provider("kite")
+        quote = provider.quotes([symbol]).get(symbol, {})
+        price = float(quote.get("last_price", 0))
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("No valid last price")
+        stamp = quote.get("timestamp")
+        age = None
+        if isinstance(stamp, datetime):
+            stamp = stamp.replace(tzinfo=now.tzinfo) if stamp.tzinfo is None else stamp.astimezone(now.tzinfo)
+            age = (datetime.now(now.tzinfo) - stamp).total_seconds()
+        return jsonify({"symbol": symbol, "last_price": price,
+                        "timestamp": stamp.isoformat() if isinstance(stamp, datetime) else None,
+                        "fresh": age is not None and 0 <= age <= 30,
+                        "session_window": entry_open(now),
+                        "indicative_only": True})
+    except Exception as exc:
+        logger.warning("Read-only quote failed: %s", type(exc).__name__)
+        return jsonify({"error": "Last quote unavailable"}), 503
+
+
+@app.route("/api/broker/paper/preview", methods=["POST"])
+def api_connected_paper_preview():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {"symbol", "lots"}:
+        return jsonify({"error": "Provide symbol and lots only"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Invalid symbol or lots"}), 400
+    try:
+        from broker.paper_entry import prepare_entry
+        from data.market_data_provider import create_market_data_provider
+        signal = prepare_entry(create_market_data_provider("kite"), symbol, lots,
+                               float(os.getenv("INITIAL_CAPITAL", "50000")),
+                               float(os.getenv("RISK_PER_TRADE", "0.01")))
+        return jsonify({"preview": signal, "estimated_cost": signal["entry_premium"] * signal["quantity"],
+                        "planned_loss": (signal["entry_premium"] - signal["sl_price"]) * signal["quantity"]})
+    except (ValueError, LookupError) as exc:
+        allowed = {"Outside normal market session", "Positive integer lots required",
+                   "Invalid risk configuration", "Active option not uniquely resolved",
+                   "Invalid instrument lot size", "Missing quote timestamp", "Stale quote",
+                   "Two-sided quote required", "Invalid quote", "Insufficient displayed ask quantity",
+                   "Invalid stop or target", "Capital or planned stop-loss budget exceeded",
+                   "Instrument not uniquely resolved"}
+        return jsonify({"error": str(exc) if str(exc) in allowed else "Instrument, quote or risk validation failed"}), 422
+    except Exception as exc:
+        logger.warning("Paper preview failed: %s", type(exc).__name__)
+        return jsonify({"error": "Quote unavailable"}), 503
+
+
+@app.route("/api/broker/paper/status")
+def api_connected_paper_status():
+    connected_mode = os.getenv("CONNECTED_PAPER_ONLY") == "1" and os.getenv("OFFLINE_SANDBOX") != "1"
+    with order_manager._lock:
+        result = order_manager.to_dict()
+    result["connected_paper"] = connected_mode
+    result["entry_enabled"] = (connected_mode and os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") == "1"
+                               and os.getenv("TRADE_MODE") == "paper"
+                               and os.getenv("ORDER_CONFIRMATION") == "manual")
+    result["live_execution_enabled"] = False
+    return jsonify(result)
+
+
+@app.route("/api/broker/paper/request-status", methods=["POST"])
+def api_connected_paper_request_status():
+    """Read-only lookup; absence is not proof that an in-flight request failed."""
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    key = request.headers.get("Idempotency-Key", "")
+    body = request.get_json(silent=True)
+    if (not 1 <= len(key) <= 128 or not key.isascii() or not key.isprintable()
+            or key.strip() != key or not isinstance(body, dict) or set(body) != {"symbol", "lots"}):
+        return jsonify({"error": "Invalid request identity"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Invalid request intent"}), 400
+    result = order_manager.replay_connected_entry(key, symbol, lots)
+    if result is None:
+        return jsonify({"action": "not_found", "reason": "No committed entry found; original request may still be in flight"})
+    return jsonify(result), {"duplicate": 200, "rejected": 409}.get(result["action"], 503)
+
+
+@app.route("/api/broker/paper/enter", methods=["POST"])
+def api_connected_paper_enter():
+    """Manual paper entry with server-side instrument and quote validation."""
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper mode required"}), 409
+    request_id = request.headers.get("Idempotency-Key", "")
+    if not 1 <= len(request_id) <= 128 or not request_id.isascii() or not request_id.isprintable() or request_id.strip() != request_id:
+        return jsonify({"error": "Valid Idempotency-Key header required"}), 400
+    if os.getenv("TRADE_MODE") != "paper" or os.getenv("ORDER_CONFIRMATION") != "manual":
+        return jsonify({"error": "Manual paper execution required"}), 409
+    if os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") != "1":
+        return jsonify({"error": "Connected paper entry not enabled"}), 409
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {"symbol", "lots"}:
+        return jsonify({"error": "Provide symbol and lots only"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Valid NFO option symbol and positive integer lots required"}), 400
+    replay = order_manager.replay_connected_entry(request_id, symbol, lots)
+    if replay is not None:
+        return jsonify(replay), {"duplicate": 200, "rejected": 409}.get(replay["action"], 503)
+    try:
+        from broker.paper_entry import prepare_entry
+        from data.market_data_provider import create_market_data_provider
+        provider = create_market_data_provider("kite")
+        signal = prepare_entry(provider, symbol, lots,
+                               float(os.getenv("INITIAL_CAPITAL", "50000")),
+                               float(os.getenv("RISK_PER_TRADE", "0.01")))
+        signal["api_intent"] = {"symbol": symbol, "lots": lots}
+        result = order_manager.enter_connected_paper(signal, request_id=request_id)
+    except ValueError:
+        return jsonify({"error": "Instrument, quote or risk validation failed"}), 422
+    except Exception as exc:
+        logger.error("Connected paper entry failed: %s", type(exc).__name__)
+        return jsonify({"error": "Paper entry outcome unavailable; reconcile before retry"}), 503
+    status = {"executed": 201, "duplicate": 200, "rejected": 409, "uncertain": 503}
+    return jsonify(result), status.get(result.get("action"), 503)
+
+
 @app.route("/api/broker/confirm", methods=["POST"])
 def api_broker_confirm_signal():
     """Confirm a pending signal (manual confirmation mode)."""
     body = request.get_json(force=True) if request.is_json else {}
-    index = body.get("index", 0)
+    index = body.get("index")
+    if type(index) is not int or index < 0:
+        return jsonify({"error": "Valid signal index required"}), 400
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        return jsonify({"error": "Connected confirmations blocked until fresh quote validation"}), 409
     result = order_manager.confirm_signal(index)
     return jsonify(result)
 
@@ -3197,7 +3561,9 @@ def api_broker_confirm_signal():
 def api_broker_reject_signal():
     """Reject a pending signal (manual confirmation mode)."""
     body = request.get_json(force=True) if request.is_json else {}
-    index = body.get("index", 0)
+    index = body.get("index")
+    if type(index) is not int or index < 0:
+        return jsonify({"error": "Valid signal index required"}), 400
     result = order_manager.reject_signal(index)
     return jsonify(result)
 
@@ -3206,17 +3572,44 @@ def api_broker_reject_signal():
 def api_broker_exit():
     """Manually exit a specific position by order_id."""
     body = request.get_json(force=True) if request.is_json else {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "JSON object required"}), 400
     order_id = body.get("order_id", "")
-    price = float(body.get("price", 0))
+    if not isinstance(order_id, str) or not order_id:
+        return jsonify({"error": "order_id required"}), 400
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        from zoneinfo import ZoneInfo
+        if os.getenv("OFFLINE_SANDBOX") == "1" or not market_open(datetime.now(ZoneInfo("Asia/Kolkata"))):
+            return jsonify({"error": "Outside configured exit session; position retained"}), 409
+        pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
+        if pos is None:
+            return jsonify({"error": "Open position not found"}), 404
+        try:
+            from data.market_data_provider import create_market_data_provider
+            bid = create_market_data_provider("kite").exit_quote(pos.symbol, quantity=pos.quantity, with_timestamp=True)
+            price = bid["price"] if bid else None
+        except Exception:
+            price = None
+        if price is None:
+            return jsonify({"error": "Fresh exit bid unavailable"}), 409
+    else:
+        try:
+            price = float(body.get("price", 0))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid price"}), 400
     if not order_id:
         return jsonify({"error": "order_id required"}), 400
-    result = order_manager.exit_position(order_id, price=price, reason="MANUAL_EXIT")
+    result = order_manager.exit_position(order_id, price=price, reason="MANUAL_EXIT",
+        quote_timestamp=bid["timestamp"] if os.getenv("CONNECTED_PAPER_ONLY") == "1" else None)
     return jsonify(result)
 
 
 if __name__ == "__main__":
     initialize()
 
+    # Recover durable connected paper state before starting any worker.
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        order_manager.initialize_persistence()
     # Connect broker adapter (paper by default)
     order_manager.connect()
 

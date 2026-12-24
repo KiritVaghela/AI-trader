@@ -18,11 +18,17 @@ tracks WHAT happened (position state).
 from __future__ import annotations
 
 import os
+import math
+import copy
+import uuid
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from datetime import datetime, date
 from typing import Optional
+from zoneinfo import ZoneInfo
+from broker.session_calendar import entry_open, exit_due, market_open
+from broker.paper_costs import estimate_cost
 
 from broker.base_adapter import (
     BrokerAdapter,
@@ -53,6 +59,8 @@ class ManagedPosition:
     target_price: float
     sl_order_id: Optional[str] = None  # broker's SL order ID
     current_price: float = 0.0
+    peak_price: float = 0.0
+    quote_time: Optional[datetime] = None
     pnl: float = 0.0
     status: str = "OPEN"               # OPEN, CLOSED
     exit_time: Optional[datetime] = None
@@ -76,13 +84,26 @@ class OrderManager:
 
     def __init__(self):
         self._mode = os.getenv("TRADE_MODE", "paper").lower()
+        if os.getenv("OFFLINE_SANDBOX") == "1" and self._mode != "paper":
+            raise RuntimeError("Offline sandbox requires paper execution")
+        if os.getenv("CONNECTED_PAPER_ONLY") == "1" and self._mode != "paper":
+            raise RuntimeError("Connected paper runtime forbids live execution")
         self._max_daily_loss = float(os.getenv("MAX_DAILY_LOSS", "-5000"))
+        if not float("-inf") < self._max_daily_loss < 0:
+            raise ValueError("MAX_DAILY_LOSS must be a finite negative INR amount")
         self._max_concurrent = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
+        self._max_trades = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
+        if self._max_concurrent < 1 or self._max_trades < 1:
+            raise ValueError("Position and trade limits must be positive")
         self._confirmation_mode = os.getenv("ORDER_CONFIRMATION", "auto").lower()
+        if self._confirmation_mode not in ("manual", "auto"):
+            raise ValueError("Invalid confirmation mode")
+        if self._mode not in ("paper", "zerodha"):
+            raise ValueError("Invalid trade mode")
 
         # Initialize the appropriate adapter
         if self._mode == "zerodha":
-            self._adapter: BrokerAdapter = ZerodhaAdapter()
+            raise RuntimeError("Live execution blocked pending order lifecycle validation")
         else:
             self._adapter: BrokerAdapter = PaperAdapter()
 
@@ -93,11 +114,98 @@ class OrderManager:
         self._halted: bool = False      # set by kill switch or max loss
         self._halt_reason: str = ""
         self._pending_signals: list[dict] = []  # for manual confirmation mode
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._trading_day = datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
+        self._store = None
+        self._revision = 0
+        self._persistence_failed = False
+        self._emergency = False
+        self._entry_requests = {}
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
                     f"confirmation={self._confirmation_mode}")
+
+    def initialize_persistence(self, store=None):
+        with self._lock:
+            if self._store is not None or self._positions:
+                raise RuntimeError("Persistence must initialize once before trading")
+            if store is None:
+                from database.paper_state import PaperStateStore
+                store = PaperStateStore()
+            store.initialize()
+            revision, payload = store.load()
+            if payload is not None:
+                self.restore_snapshot(payload)
+            self._store = store
+            self._revision = revision
+            if not self._persist():
+                raise RuntimeError("Initial paper state save failed")
+
+    def _persist(self):
+        if self._persistence_failed:
+            return False
+        if self._store is None:
+            return os.getenv("CONNECTED_PAPER_ONLY") != "1"
+        try:
+            self._revision = self._store.save(self._revision, self.snapshot())
+            return True
+        except Exception as exc:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Persistent state failure; restart and reconcile"
+            logger.error("Paper state save failed: %s", type(exc).__name__)
+            return False
+
+    def snapshot(self):
+        with self._lock:
+            positions = []
+            for pos in self._positions:
+                row = asdict(pos)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row[key] is not None:
+                        row[key] = row[key].isoformat()
+                positions.append(row)
+            return {"version": 1, "trading_day": self._trading_day,
+                    "positions": positions, "daily_pnl": self._daily_pnl,
+                    "trade_count": self._trade_count, "halted": self._halted,
+                    "halt_reason": self._halt_reason, "emergency": self._emergency, "entry_requests": self._entry_requests.copy()}
+
+    def restore_snapshot(self, payload):
+        """Restore only into a fresh paper manager; pending signals expire."""
+        with self._lock:
+            if self._positions or self._mode != "paper" or payload["version"] != 1:
+                raise RuntimeError("Invalid paper recovery context")
+            positions = []
+            for row in payload["positions"]:
+                row = dict(row)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row.get(key) is not None:
+                        row[key] = datetime.fromisoformat(row[key])
+                pos = ManagedPosition(**row)
+                if pos.status not in ("OPEN", "CLOSED") or pos.quantity <= 0:
+                    raise ValueError("Invalid recovered position")
+                pos.quote_time = None
+                positions.append(pos)
+            if len({p.order_id for p in positions}) != len(positions):
+                raise ValueError("Duplicate recovered order IDs")
+            pnl = float(payload["daily_pnl"])
+            count = payload["trade_count"]
+            if not math.isfinite(pnl) or type(count) is not int or count < 0:
+                raise ValueError("Invalid recovered risk counters")
+            self._adapter.restore_positions([
+                Position(symbol=p.symbol, quantity=p.quantity, average_price=p.entry_price,
+                         last_price=p.current_price, order_id=p.order_id)
+                for p in positions if p.status == "OPEN"])
+            self._positions = positions
+            self._daily_pnl = pnl
+            self._trade_count = count
+            self._trading_day = date.fromisoformat(payload["trading_day"]).isoformat()
+            self._halted = True
+            self._halt_reason = payload["halt_reason"] if payload["halted"] else "Recovery requires review"
+            self._entry_requests = dict(payload.get("entry_requests", {}))
+            self._emergency = bool(payload.get("emergency", payload["halt_reason"] == "KILL SWITCH activated"))
+            self._pending_signals.clear()
 
     # ── Properties ────────────────────────────────────────────────────
 
@@ -150,12 +258,16 @@ class OrderManager:
 
     def reset_daily(self):
         """Call at start of each trading day to reset counters."""
-        self._daily_pnl = 0.0
-        self._trade_count = 0
-        self._halted = False
-        self._halt_reason = ""
-        self._pending_signals.clear()
-        logger.info("OrderManager: daily reset")
+        with self._lock:
+            today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+            if today <= self._trading_day or self.open_positions or self._persistence_failed:
+                return False
+            self._trading_day = today
+            self._daily_pnl = 0.0
+            self._trade_count = 0
+            self._pending_signals.clear()
+            # A manual or recovery halt must not silently disappear.
+            return self._persist()
 
     # ── Entry ─────────────────────────────────────────────────────────
 
@@ -173,6 +285,10 @@ class OrderManager:
           order_id: (if executed)
         """
         with self._lock:
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                return {"action": "rejected", "reason": "Use validated connected entry"}
+            if not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Invalid signal quantity or price"}
             # ── Safety checks ─────────────────────────────────────────
 
             # 1. Halted?
@@ -185,6 +301,9 @@ class OrderManager:
                 self._halt_reason = f"Max daily loss breached (₹{self._daily_pnl:,.0f})"
                 logger.warning(f"HALT: {self._halt_reason}")
                 return {"action": "rejected", "reason": self._halt_reason}
+
+            if self._trade_count >= self._max_trades:
+                return {"action": "rejected", "reason": "Daily trade limit reached"}
 
             # 3. Concurrent position limit?
             open_count = len(self.open_positions)
@@ -215,6 +334,155 @@ class OrderManager:
             # ── Execute ───────────────────────────────────────────────
             return self._execute_entry(signal)
 
+    def replay_connected_entry(self, request_id, symbol, lots):
+        """Read committed request intent without requiring a new market quote."""
+        with self._lock:
+            if self._persistence_failed or self._store is None:
+                return {"action": "uncertain", "reason": "Persistent state unavailable"}
+            prior = self._entry_requests.get(request_id)
+            if prior is None:
+                return None
+            if not isinstance(prior, dict) or prior.get("api_intent") != {"symbol": symbol, "lots": lots}:
+                return {"action": "rejected", "reason": "Request ID payload conflict"}
+            return {"action": "duplicate", "order_id": prior["order_id"]}
+
+    def enter_connected_paper(self, signal, request_id=None):
+        """Explicit manual entry; caller must prepare a fresh server-side quote."""
+        with self._lock:
+            if self._mode != "paper" or os.getenv("CONNECTED_PAPER_ONLY") != "1":
+                return {"action": "rejected", "reason": "Connected paper required"}
+            if request_id is None:
+                return {"action": "rejected", "reason": "Request ID required"}
+            if request_id is not None:
+                if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+                    return {"action": "rejected", "reason": "Invalid request ID"}
+                if self._persistence_failed:
+                    return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
+                if request_id in self._entry_requests:
+                    prior = self._entry_requests[request_id]
+                    if not isinstance(prior, dict) or prior["intent"] != self._entry_intent(signal) or prior.get("api_intent") != signal.get("api_intent"):
+                        return {"action": "rejected", "reason": "Request ID payload conflict"}
+                    return {"action": "duplicate", "order_id": prior["order_id"]}
+            if self._store is None or self._persistence_failed:
+                return {"action": "rejected", "reason": "Persistent state unavailable"}
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            if not entry_open(now):
+                return {"action": "rejected", "reason": "Outside entry window"}
+            self.reset_daily()
+            if self._persistence_failed or self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
+                return {"action": "rejected", "reason": "Prior-day positions require resolution"}
+            if not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Invalid signal"}
+            if self._halted or self._daily_pnl <= self._max_daily_loss:
+                return {"action": "rejected", "reason": "Risk halt"}
+            if self._trade_count >= self._max_trades or len(self.open_positions) >= self._max_concurrent:
+                return {"action": "rejected", "reason": "Trade or position limit reached"}
+            if any(p.symbol == signal["symbol"] or p.direction == signal["direction"] for p in self.open_positions):
+                return {"action": "rejected", "reason": "Duplicate position"}
+            capital = float(os.getenv("INITIAL_CAPITAL", "50000"))
+            risk = float(os.getenv("RISK_PER_TRADE", "0.01"))
+            exposure = sum(p.entry_price * p.quantity for p in self.open_positions)
+            planned_loss = sum(max(0, p.entry_price - p.sl_price) * p.quantity for p in self.open_positions)
+            quantity = signal["quantity"]
+            cost = signal["entry_premium"] * quantity
+            loss = (signal["entry_premium"] - signal["sl_price"]) * quantity
+            available = capital + min(0, self._daily_pnl)
+            if not math.isfinite(capital) or not 0 < risk <= 1 or exposure + cost > available:
+                return {"action": "rejected", "reason": "Capital exposure limit"}
+            if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
+                return {"action": "rejected", "reason": "Planned loss budget exceeded"}
+            # Offline synthetic lifecycle tests have no exchange quote.
+            if os.getenv("OFFLINE_SANDBOX") != "1":
+                try:
+                    stamp = datetime.fromisoformat(signal["quote_timestamp"])
+                    current = datetime.now(ZoneInfo("Asia/Kolkata"))
+                    if stamp.tzinfo is None or not 0 <= (current - stamp).total_seconds() <= 30:
+                        raise ValueError("Stale quote")
+                    if not entry_open(current):
+                        return {"action": "rejected", "reason": "Outside entry window"}
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    return {"action": "rejected", "reason": "Missing or stale execution quote"}
+            return self._commit_paper_entry(signal, request_id)
+
+    @staticmethod
+    def _entry_intent(signal):
+        return {key: signal.get(key) for key in ("symbol", "direction", "quantity", "strategy")}
+
+    def _commit_candidate(self, candidate):
+        """Commit first; on ambiguous failure freeze until durable state is reloaded."""
+        try:
+            revision = self._store.save(self._revision, candidate)
+        except Exception as exc:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Persistent state failure; restart and reconcile"
+            logger.error("Paper commit failed: %s", type(exc).__name__)
+            return False
+        self._revision = revision
+        try:
+            positions = []
+            for raw in candidate["positions"]:
+                row = dict(raw)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row[key] is not None:
+                        row[key] = datetime.fromisoformat(row[key])
+                positions.append(ManagedPosition(**row))
+            adapter = PaperAdapter()
+            adapter.authenticate()
+            adapter.restore_positions([
+                Position(symbol=p.symbol, quantity=p.quantity, average_price=p.entry_price,
+                         last_price=p.current_price, order_id=p.order_id, pnl=p.pnl)
+                for p in positions if p.status == "OPEN"])
+            self._adapter = adapter
+            self._positions = positions
+            self._daily_pnl = candidate["daily_pnl"]
+            self._trade_count = candidate["trade_count"]
+            self._entry_requests = candidate["entry_requests"]
+            self._halted = candidate["halted"]
+            self._halt_reason = candidate["halt_reason"]
+            return True
+        except Exception:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Committed state requires reload"
+            return False
+
+    def _commit_paper_entry(self, signal, request_id):
+        if not self._adapter.is_connected:
+            return {"action": "rejected", "reason": "Paper adapter disconnected"}
+        price = signal["entry_premium"]
+        order_id = "PAPER-" + uuid.uuid4().hex
+        candidate = self.snapshot()
+        pos = ManagedPosition(order_id=order_id, symbol=signal["symbol"],
+                              direction=signal["direction"], strategy=signal.get("strategy", ""),
+                              entry_time=datetime.now(), entry_price=price, quantity=signal["quantity"],
+                              sl_price=signal["sl_price"], target_price=signal["target_price"],
+                              current_price=price, peak_price=price)
+        row = asdict(pos)
+        row["entry_time"] = pos.entry_time.isoformat()
+        candidate["positions"].append(row)
+        candidate["trade_count"] += 1
+        candidate["entry_requests"][request_id] = {"order_id": order_id, "intent": self._entry_intent(signal), "api_intent": signal.get("api_intent")}
+        if not self._commit_candidate(candidate):
+            return {"action": "uncertain", "reason": "Reload durable state before retry"}
+        return {"action": "executed", "order_id": order_id, "fill_price": price}
+
+    def _commit_paper_exit(self, pos, price, reason):
+        if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            return {"action": "rejected", "reason": "Valid exit price required"}
+        candidate = self.snapshot()
+        row = next(r for r in candidate["positions"] if r["order_id"] == pos.order_id)
+        pnl = (price - pos.entry_price) * pos.quantity
+        row.update(status="CLOSED", exit_time=datetime.now().isoformat(),
+                   exit_price=price, exit_reason=reason, pnl=pnl)
+        candidate["daily_pnl"] += pnl
+        if candidate["daily_pnl"] <= self._max_daily_loss:
+            candidate["halted"] = True
+            candidate["halt_reason"] = "Daily loss limit reached"
+        if not self._commit_candidate(candidate):
+            return {"action": "uncertain", "reason": "Reload durable state before retry"}
+        return {"action": "executed", "pnl": pnl, "order_id": pos.order_id}
+
     def confirm_signal(self, index: int) -> dict:
         """
         Confirm a pending signal (manual mode). Called from dashboard.
@@ -223,6 +491,18 @@ class OrderManager:
             if index < 0 or index >= len(self._pending_signals):
                 return {"action": "rejected", "reason": "Invalid signal index"}
             signal = self._pending_signals.pop(index)
+            try:
+                age = (datetime.now() - datetime.fromisoformat(signal["received_at"])).total_seconds()
+            except (ValueError, KeyError, TypeError):
+                age = float("inf")
+            if not 0 <= age <= 60 or not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Expired or invalid signal"}
+            if self._halted or self._daily_pnl <= self._max_daily_loss:
+                return {"action": "rejected", "reason": "Trading halted or loss limit reached"}
+            if self._trade_count >= self._max_trades or len(self.open_positions) >= self._max_concurrent:
+                return {"action": "rejected", "reason": "Trade or position limit reached"}
+            if any(p.direction == signal.get("direction") for p in self.open_positions):
+                return {"action": "rejected", "reason": "Duplicate direction"}
             return self._execute_entry(signal)
 
     def reject_signal(self, index: int) -> dict:
@@ -234,10 +514,24 @@ class OrderManager:
             logger.info(f"Signal REJECTED by user: {signal.get('symbol')}")
             return {"action": "rejected", "reason": "Rejected by user"}
 
-    def _execute_entry(self, signal: dict) -> dict:
+    @staticmethod
+    def _valid_signal(signal):
+        try:
+            quantity = signal.get("quantity", signal.get("lots"))
+            entry = signal["entry_premium"]
+            sl = signal.get("sl_price", entry * 0.85)
+            target = signal.get("target_price", entry * 1.50)
+            return (type(quantity) is int and quantity > 0
+                    and bool(signal["symbol"]) and signal.get("direction") in ("CALL", "PUT")
+                    and all(math.isfinite(x) for x in (entry, sl, target))
+                    and 0 < sl < entry < target)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
+    def _execute_entry(self, signal: dict, request_id=None) -> dict:
         """Place the actual entry order via the adapter."""
         symbol = signal["symbol"]
-        quantity = signal.get("lots", 65)
+        quantity = signal.get("quantity", signal.get("lots"))
         entry_premium = signal.get("entry_premium", 0)
 
         resp = self._adapter.buy(
@@ -247,7 +541,8 @@ class OrderManager:
             tag=signal.get("strategy", "")[:20],
         )
 
-        if resp.status in (OrderStatus.COMPLETE, OrderStatus.OPEN):
+        if (resp.status == OrderStatus.COMPLETE and resp.filled_quantity == quantity
+                and math.isfinite(resp.average_price) and resp.average_price > 0):
             fill_price = resp.average_price if resp.average_price > 0 else entry_premium
             pos = ManagedPosition(
                 order_id=resp.order_id,
@@ -256,6 +551,8 @@ class OrderManager:
                 strategy=signal.get("strategy", ""),
                 entry_time=datetime.now(),
                 entry_price=fill_price,
+                current_price=fill_price,
+                peak_price=fill_price,
                 quantity=quantity,
                 sl_price=signal.get("sl_price", fill_price * 0.85),
                 target_price=signal.get("target_price", fill_price * 1.50),
@@ -264,6 +561,10 @@ class OrderManager:
             )
             self._positions.append(pos)
             self._trade_count += 1
+            if request_id is not None:
+                self._entry_requests[request_id] = resp.order_id
+            if not self._persist():
+                return {"action": "uncertain", "reason": "Simulated fill not durably recorded; do not retry until reconciled", "order_id": resp.order_id}
 
             logger.info(
                 f"ENTRY: {signal.get('direction')} {symbol} ×{quantity} @ ₹{fill_price:.2f} "
@@ -283,12 +584,32 @@ class OrderManager:
 
     # ── Exit ──────────────────────────────────────────────────────────
 
-    def exit_position(self, order_id: str, price: float = 0, reason: str = "MANUAL") -> dict:
+    @staticmethod
+    def _connected_quote_valid(stamp):
+        if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+            return True
+        try:
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            ts = datetime.fromisoformat(stamp)
+            return ts.tzinfo is not None and market_open(now) and 0 <= (now-ts).total_seconds() <= 30
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    def exit_position(self, order_id: str, price: float = 0, reason: str = "MANUAL", quote_timestamp=None) -> dict:
         """Exit a specific position by its order_id."""
         with self._lock:
+            if self._persistence_failed:
+                return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
             pos = next((p for p in self._positions if p.order_id == order_id and p.status == "OPEN"), None)
             if not pos:
                 return {"action": "rejected", "reason": f"No open position with ID {order_id}"}
+
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                if self._store is None:
+                    return {"action": "rejected", "reason": "Persistent state unavailable"}
+                if not self._connected_quote_valid(quote_timestamp):
+                    return {"action": "rejected", "reason": "Fresh in-session exit bid required"}
+                return self._commit_paper_exit(pos, price, reason)
 
             resp = self._adapter.sell(
                 symbol=pos.symbol,
@@ -297,7 +618,8 @@ class OrderManager:
                 tag=reason[:20],
             )
 
-            if resp.status in (OrderStatus.COMPLETE, OrderStatus.OPEN):
+            if (resp.status == OrderStatus.COMPLETE and resp.filled_quantity == pos.quantity
+                    and math.isfinite(resp.average_price) and resp.average_price > 0):
                 fill = resp.average_price if resp.average_price > 0 else price
                 pnl = (fill - pos.entry_price) * pos.quantity
                 pos.status = "CLOSED"
@@ -318,6 +640,8 @@ class OrderManager:
                     self._halt_reason = f"Max daily loss breached (₹{self._daily_pnl:,.0f})"
                     logger.warning(f"HALT: {self._halt_reason}")
 
+                if not self._persist():
+                    return {"action": "uncertain", "reason": "Simulated exit not durably recorded", "order_id": resp.order_id}
                 return {"action": "executed", "pnl": pnl, "order_id": resp.order_id}
             else:
                 logger.error(f"EXIT FAILED: {pos.symbol} — {resp.message}")
@@ -341,19 +665,33 @@ class OrderManager:
                     logger.debug(f"SL updated: {pos.symbol} ₹{old_sl:.2f} → ₹{new_sl:.2f}")
                 break
 
-    def check_sl_target(self, symbol: str, current_price: float):
+    def check_sl_target(self, symbol: str, current_price: float, quote_timestamp=None):
         """Check if any open position has hit SL or target. Called by tick monitor."""
+        if not math.isfinite(current_price) or current_price <= 0:
+            return
         with self._lock:
+            if not self._connected_quote_valid(quote_timestamp):
+                return
             for pos in self._positions:
                 if pos.symbol != symbol or pos.status != "OPEN":
                     continue
                 pos.current_price = current_price
+                pos.quote_time = datetime.fromisoformat(quote_timestamp) if quote_timestamp else datetime.now()
+                pos.peak_price = max(pos.peak_price, current_price)
                 pos.pnl = (current_price - pos.entry_price) * pos.quantity
 
-                if current_price <= pos.sl_price:
-                    self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
+                if self._emergency:
+                    self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH", quote_timestamp=quote_timestamp)
+                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and (exit_due(datetime.now(ZoneInfo("Asia/Kolkata"))) or self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()):
+                    self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT", quote_timestamp=quote_timestamp)
+                elif current_price <= pos.sl_price:
+                    self.exit_position(pos.order_id, price=current_price, reason="SL_HIT", quote_timestamp=quote_timestamp)
                 elif current_price >= pos.target_price:
-                    self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT")
+                    self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT", quote_timestamp=quote_timestamp)
+                elif pos.peak_price >= pos.entry_price * 1.10:
+                    pos.sl_price = max(pos.sl_price, round(pos.peak_price * 0.95, 2))
+                if pos in self._positions and pos.status == "OPEN":
+                    self._persist()
 
     # ── Safety ────────────────────────────────────────────────────────
 
@@ -364,6 +702,9 @@ class OrderManager:
         with self._lock:
             self._halted = True
             self._halt_reason = "KILL SWITCH activated"
+            self._emergency = True
+            self._persist()
+            self._pending_signals.clear()
             logger.warning("=" * 50)
             logger.warning("  KILL SWITCH ACTIVATED")
             logger.warning("=" * 50)
@@ -372,15 +713,20 @@ class OrderManager:
             results = []
             for pos in self._positions:
                 if pos.status == "OPEN":
+                    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                        results.append({"action": "rejected", "reason": "Awaiting fresh bid", "order_id": pos.order_id})
+                        continue
                     result = self.exit_position(pos.order_id, price=pos.current_price, reason="KILL_SWITCH")
                     results.append(result)
 
-            # Also trigger adapter's own kill switch (catches anything we missed)
-            adapter_results = self._adapter.kill_switch()
+            # Never issue account-wide exits or retry uncertain fills blindly.
+            adapter_results = []
 
             return {
                 "halted": True,
-                "positions_closed": len(results),
+                "positions_closed": sum(r.get("action") == "executed" for r in results),
+                "positions_remaining": len(self.open_positions),
+                "results": results,
                 "adapter_exits": len(adapter_results),
                 "daily_pnl": self._daily_pnl,
             }
@@ -388,8 +734,20 @@ class OrderManager:
     def resume(self) -> dict:
         """Resume trading after a halt (manual action)."""
         with self._lock:
+            if self._persistence_failed:
+                return {"halted": True, "reason": "Persistent state failure"}
+            self.reset_daily()
+            if self._persistence_failed:
+                return {"halted": True, "reason": "Persistent state failure"}
+            if self._emergency and self.open_positions:
+                return {"halted": True, "reason": "Emergency exits pending"}
+            if self._daily_pnl <= self._max_daily_loss:
+                return {"halted": True, "reason": "Daily loss limit reached"}
             self._halted = False
             self._halt_reason = ""
+            self._emergency = False
+            if not self._persist():
+                return {"halted": True, "reason": "Persistent state failure"}
             logger.info("Trading RESUMED")
             return {"halted": False}
 
@@ -457,7 +815,11 @@ class OrderManager:
             "connected": self._adapter.is_connected,
             "halted": self._halted,
             "halt_reason": self._halt_reason,
+            "persistence_ready": self._store is not None and not self._persistence_failed,
+            "trading_day": self._trading_day,
             "daily_pnl": round(self._daily_pnl, 2),
+            "daily_estimated_costs": round(sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day),2),
+            "daily_estimated_net_pnl": round(self._daily_pnl-sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day),2),
             "trade_count": self._trade_count,
             "max_daily_loss": self._max_daily_loss,
             "max_concurrent": self._max_concurrent,
@@ -474,6 +836,8 @@ class OrderManager:
                     "sl_price": p.sl_price,
                     "target_price": p.target_price,
                     "current_price": p.current_price,
+                    "quote_time": p.quote_time.isoformat() if p.quote_time else None,
+                    "peak_price": p.peak_price,
                     "pnl": round(p.pnl, 2),
                     "final_score": p.final_score,
                 }
@@ -487,6 +851,8 @@ class OrderManager:
                     "strategy": p.strategy,
                     "entry_price": p.entry_price,
                     "exit_price": p.exit_price,
+                    "estimated_cost": estimate_cost(p.entry_price,p.exit_price,p.quantity),
+                    "estimated_net_pnl": round(p.pnl-estimate_cost(p.entry_price,p.exit_price,p.quantity),2),
                     "pnl": round(p.pnl, 2),
                     "exit_reason": p.exit_reason,
                 }

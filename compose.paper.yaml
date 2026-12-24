@@ -1,0 +1,40 @@
+# Explicit opt-in: docker compose -f compose.yaml -f compose.paper.yaml up -d
+services:
+  gateway:
+    volumes:
+      - ./docker/nginx.paper.conf:/etc/nginx/conf.d/default.conf:ro
+    secrets:
+      - paper_htpasswd
+  db:
+    volumes:
+      - connected_paper_db_data:/var/lib/postgresql/data
+  backend:
+    environment:
+      OFFLINE_SANDBOX: "0"
+      MARKET_DATA_PROVIDER: kite
+      TRADE_MODE: paper
+      ORDER_CONFIRMATION: manual
+      KITE_API_KEY: "${KITE_API_KEY:?Set KITE_API_KEY in .env}"
+      KITE_ACCESS_TOKEN: "${KITE_ACCESS_TOKEN:?Set KITE_ACCESS_TOKEN in .env}"
+      KITE_API_SECRET: ""
+      ZERODHA_API_KEY: ""
+      ZERODHA_API_SECRET: ""
+      ZERODHA_ACCESS_TOKEN: ""
+      TRUEDATA_USER: ""
+      TRUEDATA_PASSWORD: ""
+      TZ: Asia/Kolkata
+      NSE_SESSION_FILE: /app/config/nse_sessions.json
+      CONNECTED_PAPER_ONLY: "1"
+      ENABLE_CONNECTED_PAPER_ENTRY: "${ENABLE_CONNECTED_PAPER_ENTRY:-0}"
+    volumes:
+      - ./config/nse_sessions.json:/app/config/nse_sessions.json:ro
+    networks: [offline, market_egress]
+networks:
+  market_egress: {}
+
+volumes:
+  connected_paper_db_data:
+
+secrets:
+  paper_htpasswd:
+    file: ${PAPER_HTPASSWD_FILE:-./.paper-htpasswd}

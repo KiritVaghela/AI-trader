@@ -13,11 +13,11 @@ if ! docker info >/dev/null 2>&1; then
   echo "Docker is unavailable. Start Docker Desktop and wait until it is ready." >&2
   exit 1
 fi
-if [[ ! -f .env.docker ]]; then
-  echo "Missing .env.docker. Follow docs/docker-setup.md first." >&2
+if [[ ! -f .env ]]; then
+  echo "Missing .env. Follow docs/docker-setup.md first." >&2
   exit 1
 fi
-dc=(docker compose --env-file .env.docker)
+dc=(docker compose --env-file .env)
 "${dc[@]}" config --quiet
 start_platform() {
   "${dc[@]}" up -d
