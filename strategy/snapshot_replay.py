@@ -3,9 +3,14 @@ from datetime import datetime
 from strategy.agent_fill_replay import Quote,backtest
 
 def frames(records,underlying,quantity):
-    """Use only a prior observation as a candidate; never same-snapshot fills."""
+    """All eligible quotes, including held contracts after candidate changes.
+    Repeated exchange timestamps are not new executable liquidity.
+    Missing quotes remain missing; never synthesize a fill.
+    """
     previous=None
     last=None
+    watermark=None
+    seen=set()
     for record in records:
         report=record["report"]
         if report.get("underlying")!=underlying or not report.get("snapshot"):
@@ -14,14 +19,23 @@ def frames(records,underlying,quantity):
         if now.tzinfo is None or (last is not None and now<=last):
             raise ValueError("Nonchronological observations")
         last=now
-        # Replay one contract at a time; other quotes cannot close that holding.
+        batch=[]
         for q in report["snapshot"]["quotes"]:
             ts=datetime.fromisoformat(q["timestamp"])
-            if ts.tzinfo is None or not 0<=(now-ts).total_seconds()<=30:
+            if ts.tzinfo is None or not 0<=(now-ts).total_seconds()<=30 or q["lot_size"]!=quantity:
                 continue
-            if previous and q["symbol"]==previous.get("contract") and q["lot_size"]==quantity:
-                yield Quote(ts,q["symbol"],q["bid"],q["ask"],q["bid_qty"],q["ask_qty"]),previous
-                break
+            batch.append((ts,q))
+        for ts,q in sorted(batch,key=lambda item:(item[0],item[1]["symbol"])):
+            if watermark is not None and ts<watermark:
+                continue
+            if ts!=watermark:
+                seen.clear()
+                watermark=ts
+            if q["symbol"] in seen:
+                continue
+            seen.add(q["symbol"])
+            candidate=previous if previous and q["symbol"]==previous.get("contract") else None
+            yield Quote(ts,q["symbol"],q["bid"],q["ask"],q["bid_qty"],q["ask_qty"]),candidate
         previous=report
 
 def load(path):
