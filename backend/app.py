@@ -429,6 +429,8 @@ def initialize():
     # ── Startup backfill: fill today's missing candles from 9:15 to now ──────
     # Runs in a background thread so the server starts immediately.
     def _startup_backfill():
+        if os.getenv("OFFLINE_SANDBOX") == "1":
+            return
         try:
             if not _is_market_hours():
                 return
@@ -619,6 +621,8 @@ def _backfill_ticks_if_stale():
     appear that fast.
     """
     global _last_tick_backfill_run
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     if not _is_market_hours():
         return
     import time as _t
@@ -698,7 +702,7 @@ def _backfill_candles_if_stale():
        This handles the case where NIFTY moves significantly after market open
        and the new ATM strike was never subscribed by the tick collector.
     """
-    if not _is_market_hours():
+    if os.getenv("OFFLINE_SANDBOX") == "1" or not _is_market_hours():
         return
     try:
         stale = read_sql(
@@ -783,6 +787,10 @@ def _backfill_candles_if_stale():
 def scan_market():
     """Run one scan cycle — compute features, check signals, score trades."""
     global state
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        state["trade_suggestions"] = []
+        state["status"] = "idle"
+        return
 
     # Only scan during market hours; clear suggestions outside market hours
     if not _is_market_hours():
@@ -1326,6 +1334,8 @@ def _run_end_of_day():
     2. Incremental model retrain with last 2 days of data
     """
     global _eod_done_date
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     import subprocess as sp
 
     today = date.today().isoformat()
@@ -2120,6 +2130,8 @@ def _tick_monitor_loop():
 def _ensure_tick_monitor():
     """Start the tick monitor thread if not already running."""
     global _tick_monitor_thread
+    if os.getenv("OFFLINE_SANDBOX") == "1":
+        return
     if _tick_monitor_thread is None or not _tick_monitor_thread.is_alive():
         _tick_monitor_thread = threading.Thread(target=_tick_monitor_loop, daemon=True, name="tick_monitor")
         _tick_monitor_thread.start()
@@ -2236,7 +2248,7 @@ def api_paper_enter():
         except Exception:
             pass
 
-    if not entry_premium:
+    if not entry_premium and os.getenv("OFFLINE_SANDBOX") != "1":
         # 2. Try TrueData REST for last 1 bar of the option
         try:
             from data.truedata_adapter import TrueDataAdapter
@@ -2372,7 +2384,7 @@ def api_paper_positions():
 
     # 2. For symbols not found in cache, fall back to TrueData REST
     missing = [s for s in open_symbols if s not in live_prices]
-    if missing:
+    if missing and os.getenv("OFFLINE_SANDBOX") != "1":
         try:
             from data.truedata_adapter import TrueDataAdapter
             _td = TrueDataAdapter()
