@@ -8,8 +8,10 @@ type Position = {
   entry_price: number; current_price?: number; sl_price?: number;
   target_price?: number; exit_price?: number; pnl: number; exit_reason?: string; quote_time?: string|null; peak_price?: number; estimated_cost?: number; estimated_net_pnl?: number;
 };
+type AgentReport = {underlying?:string; paper_execution?:{action:string;reason?:string;order_id?:string};action:string; candidate?:string; contract?:string; reason:string; timestamp?:string; reports?:{agent:string;direction:string;confidence:number;evidence:string[]}[]};
 type Status = {
-  agent_report?: {action:string; candidate?:string; contract?:string; reason:string; timestamp?:string; reports?:{agent:string;direction:string;confidence:number;evidence:string[]}[]};
+  agent_report?: AgentReport;
+  agent_reports?: AgentReport[];
   connected_paper: boolean; entry_enabled: boolean; connected: boolean;
   persistence_ready: boolean; halted: boolean; halt_reason: string;
   daily_pnl: number; daily_estimated_costs?: number; daily_estimated_net_pnl?: number; trade_count: number; max_daily_loss: number;
@@ -142,12 +144,14 @@ export default function PaperPage() {
     </header>
     <section className="border border-slate-700 rounded p-4 space-y-2">
       <h2 className="font-semibold">Agentic trading — development status</h2>
-      <p>Observation pipeline only. Autonomous entry is locked.</p>
+      <p>Paper agent pipeline · autonomous entry requires explicit configuration.</p>
       <p>{fresh && status?.agent_report ? status.agent_report.reason : "Agent evidence unavailable"}</p>
-      {fresh && status?.agent_report && <div>
-        <p>Observed at: {status.agent_report.timestamp ?? "—"} · Candidate: {status.agent_report.candidate ?? "NO_TRADE"} · Contract: {status.agent_report.contract ?? "—"}</p>
-        {status.agent_report.reports?.map(r=><div key={r.agent} className="border-t border-slate-700 py-2"><p>{r.agent}: {r.direction} · heuristic {r.confidence}</p><p className="text-slate-400">{r.evidence.join(" · ")}</p></div>)}
-      </div>}
+      {fresh && (status?.agent_reports ?? []).map((report,i)=><div key={report.underlying ?? i} className="border-t border-slate-700 py-2">
+        <p>{report.underlying} · {report.timestamp ?? "—"} · {report.candidate ?? "NO_TRADE"} · {report.contract ?? "—"}</p>
+        <p>{report.reason}</p>
+        <p>Paper execution: {report.paper_execution?.action ?? "Not attempted"} {report.paper_execution?.reason ?? ""} {report.paper_execution?.order_id ?? ""}</p>
+        {report.reports?.map(r=><div key={r.agent}><p>{r.agent}: {r.direction} · heuristic {r.confidence}</p><p className="text-slate-400">{r.evidence.join(" · ")}</p></div>)}
+      </div>)}
     </section>
     <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {[
