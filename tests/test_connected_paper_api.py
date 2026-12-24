@@ -228,3 +228,28 @@ def test_pending_status_never_executes(api, monkeypatch, result, code, action):
     api[1].replay_connected_entry.assert_called_once_with("pending-test","NFO:TESTCE",1)
     api[2].assert_not_called()
     api[1].enter_connected_paper.assert_not_called()
+
+
+@pytest.mark.parametrize("path,method", [
+    ("/api/broker/auth/login_url","GET"),
+    ("/api/broker/auth/callback","POST"),
+    ("/api/broker/connect","POST"),
+])
+def test_connected_broker_configuration_locked(api,path,method):
+    response = api[0].open(path,method=method,json={})
+    assert response.status_code == 409
+    api[1].connect.assert_not_called()
+
+
+def test_exit_outside_session_retains_position(api,monkeypatch):
+    monkeypatch.setattr("backend.app.market_open",lambda now:False)
+    response=api[0].post("/api/broker/exit",json={"order_id":"PAPER-test"})
+    assert response.status_code==409
+    api[2].assert_not_called()
+    api[1].exit_position.assert_not_called()
+
+
+def test_exit_rejects_non_object(api):
+    response=api[0].post("/api/broker/exit",json=["PAPER-test"])
+    assert response.status_code==400
+    api[1].exit_position.assert_not_called()
