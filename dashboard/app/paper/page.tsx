@@ -9,6 +9,7 @@ type Position = {
   target_price?: number; exit_price?: number; pnl: number; exit_reason?: string; quote_time?: string|null; peak_price?: number; estimated_cost?: number; estimated_net_pnl?: number;
 };
 type Status = {
+  agent_report?: {action:string; candidate?:string; contract?:string; reason:string; timestamp?:string; reports?:{agent:string;direction:string;confidence:number;evidence:string[]}[]};
   connected_paper: boolean; entry_enabled: boolean; connected: boolean;
   persistence_ready: boolean; halted: boolean; halt_reason: string;
   daily_pnl: number; daily_estimated_costs?: number; daily_estimated_net_pnl?: number; trade_count: number; max_daily_loss: number;
@@ -142,7 +143,11 @@ export default function PaperPage() {
     <section className="border border-slate-700 rounded p-4 space-y-2">
       <h2 className="font-semibold">Agentic trading — development status</h2>
       <p>Observation pipeline only. Autonomous entry is locked.</p>
-      <p className="text-slate-400">Live agent reports are not connected to this dashboard yet. Existing paper position monitoring remains active.</p>
+      <p>{fresh && status?.agent_report ? status.agent_report.reason : "Agent evidence unavailable"}</p>
+      {fresh && status?.agent_report && <div>
+        <p>Observed at: {status.agent_report.timestamp ?? "—"} · Candidate: {status.agent_report.candidate ?? "NO_TRADE"} · Contract: {status.agent_report.contract ?? "—"}</p>
+        {status.agent_report.reports?.map(r=><div key={r.agent} className="border-t border-slate-700 py-2"><p>{r.agent}: {r.direction} · heuristic {r.confidence}</p><p className="text-slate-400">{r.evidence.join(" · ")}</p></div>)}
+      </div>}
     </section>
     <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {[
