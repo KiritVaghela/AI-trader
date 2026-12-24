@@ -841,7 +841,7 @@ def _scan_kite_observation():
     state["regime"] = "UNKNOWN"
     state["status"] = "idle"
     state["last_price"] = 0
-    if now.weekday() >= 5 or not (555 <= now.hour * 60 + now.minute < 930):
+    if not market_open(now):
         return
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     end = now.replace(second=0, microsecond=0)
@@ -2089,7 +2089,7 @@ def _tick_monitor_loop():
                 continue
 
             if os.getenv("CONNECTED_PAPER_ONLY") == "1":
-                if now.weekday() < 5 and 555 <= now.hour * 60 + now.minute < 930:
+                if market_open(now):
                     for managed in order_manager.open_positions:
                         key = "managed:" + managed.symbol
                         if time.monotonic() - _tick_monitor_rest_ts.get(key, -100) < 5:
@@ -3332,6 +3332,7 @@ def api_broker_reconcile():
 
 
 # Discovery cache only; execution preparation still resolves instruments independently.
+from broker.session_calendar import entry_open, market_open
 from threading import Lock as _PaperMasterLock
 from time import monotonic as _paper_monotonic
 _paper_master_lock = _PaperMasterLock()
@@ -3431,7 +3432,7 @@ def api_connected_paper_quote():
         return jsonify({"symbol": symbol, "last_price": price,
                         "timestamp": stamp.isoformat() if isinstance(stamp, datetime) else None,
                         "fresh": age is not None and 0 <= age <= 30,
-                        "session_window": now.weekday() < 5 and 555 <= now.hour * 60 + now.minute < 915,
+                        "session_window": entry_open(now),
                         "indicative_only": True})
     except Exception as exc:
         logger.warning("Read-only quote failed: %s", type(exc).__name__)
