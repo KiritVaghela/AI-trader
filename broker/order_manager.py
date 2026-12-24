@@ -112,10 +112,45 @@ class OrderManager:
         self._pending_signals: list[dict] = []  # for manual confirmation mode
         self._lock = threading.RLock()
         self._trading_day = datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
+        self._store = None
+        self._revision = 0
+        self._persistence_failed = False
+        self._emergency = False
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
                     f"confirmation={self._confirmation_mode}")
+
+    def initialize_persistence(self, store=None):
+        with self._lock:
+            if self._store is not None or self._positions:
+                raise RuntimeError("Persistence must initialize once before trading")
+            if store is None:
+                from database.paper_state import PaperStateStore
+                store = PaperStateStore()
+            store.initialize()
+            revision, payload = store.load()
+            if payload is not None:
+                self.restore_snapshot(payload)
+            self._store = store
+            self._revision = revision
+            if not self._persist():
+                raise RuntimeError("Initial paper state save failed")
+
+    def _persist(self):
+        if self._persistence_failed:
+            return False
+        if self._store is None:
+            return os.getenv("CONNECTED_PAPER_ONLY") != "1"
+        try:
+            self._revision = self._store.save(self._revision, self.snapshot())
+            return True
+        except Exception as exc:
+            self._persistence_failed = True
+            self._halted = True
+            self._halt_reason = "Persistent state failure; restart and reconcile"
+            logger.error("Paper state save failed: %s", type(exc).__name__)
+            return False
 
     def snapshot(self):
         with self._lock:
@@ -129,7 +164,7 @@ class OrderManager:
             return {"version": 1, "trading_day": self._trading_day,
                     "positions": positions, "daily_pnl": self._daily_pnl,
                     "trade_count": self._trade_count, "halted": self._halted,
-                    "halt_reason": self._halt_reason}
+                    "halt_reason": self._halt_reason, "emergency": self._emergency}
 
     def restore_snapshot(self, payload):
         """Restore only into a fresh paper manager; pending signals expire."""
@@ -163,6 +198,7 @@ class OrderManager:
             self._trading_day = date.fromisoformat(payload["trading_day"]).isoformat()
             self._halted = True
             self._halt_reason = payload["halt_reason"] if payload["halted"] else "Recovery requires review"
+            self._emergency = bool(payload.get("emergency", payload["halt_reason"] == "KILL SWITCH activated"))
             self._pending_signals.clear()
 
     # ── Properties ────────────────────────────────────────────────────
@@ -216,12 +252,16 @@ class OrderManager:
 
     def reset_daily(self):
         """Call at start of each trading day to reset counters."""
-        self._daily_pnl = 0.0
-        self._trade_count = 0
-        self._halted = False
-        self._halt_reason = ""
-        self._pending_signals.clear()
-        logger.info("OrderManager: daily reset")
+        with self._lock:
+            today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+            if today <= self._trading_day or self.open_positions or self._persistence_failed:
+                return False
+            self._trading_day = today
+            self._daily_pnl = 0.0
+            self._trade_count = 0
+            self._pending_signals.clear()
+            # A manual or recovery halt must not silently disappear.
+            return self._persist()
 
     # ── Entry ─────────────────────────────────────────────────────────
 
@@ -239,6 +279,8 @@ class OrderManager:
           order_id: (if executed)
         """
         with self._lock:
+            if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                return {"action": "rejected", "reason": "Use validated connected entry"}
             if not self._valid_signal(signal):
                 return {"action": "rejected", "reason": "Invalid signal quantity or price"}
             # ── Safety checks ─────────────────────────────────────────
@@ -291,6 +333,11 @@ class OrderManager:
         with self._lock:
             if self._mode != "paper" or os.getenv("CONNECTED_PAPER_ONLY") != "1":
                 return {"action": "rejected", "reason": "Connected paper required"}
+            if self._store is None or self._persistence_failed:
+                return {"action": "rejected", "reason": "Persistent state unavailable"}
+            self.reset_daily()
+            if self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
+                return {"action": "rejected", "reason": "Prior-day positions require resolution"}
             if not self._valid_signal(signal):
                 return {"action": "rejected", "reason": "Invalid signal"}
             if self._halted or self._daily_pnl <= self._max_daily_loss:
@@ -391,6 +438,8 @@ class OrderManager:
             )
             self._positions.append(pos)
             self._trade_count += 1
+            if not self._persist():
+                return {"action": "uncertain", "reason": "Simulated fill not durably recorded", "order_id": resp.order_id}
 
             logger.info(
                 f"ENTRY: {signal.get('direction')} {symbol} ×{quantity} @ ₹{fill_price:.2f} "
@@ -446,6 +495,8 @@ class OrderManager:
                     self._halt_reason = f"Max daily loss breached (₹{self._daily_pnl:,.0f})"
                     logger.warning(f"HALT: {self._halt_reason}")
 
+                if not self._persist():
+                    return {"action": "uncertain", "reason": "Simulated exit not durably recorded", "order_id": resp.order_id}
                 return {"action": "executed", "pnl": pnl, "order_id": resp.order_id}
             else:
                 logger.error(f"EXIT FAILED: {pos.symbol} — {resp.message}")
@@ -482,7 +533,7 @@ class OrderManager:
                 pos.peak_price = max(pos.peak_price, current_price)
                 pos.pnl = (current_price - pos.entry_price) * pos.quantity
 
-                if self._halt_reason == "KILL SWITCH activated":
+                if self._emergency:
                     self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH")
                 elif current_price <= pos.sl_price:
                     self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
@@ -490,6 +541,8 @@ class OrderManager:
                     self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT")
                 elif pos.peak_price >= pos.entry_price * 1.10:
                     pos.sl_price = max(pos.sl_price, round(pos.peak_price * 0.95, 2))
+                if pos.status == "OPEN":
+                    self._persist()
 
     # ── Safety ────────────────────────────────────────────────────────
 
@@ -500,6 +553,8 @@ class OrderManager:
         with self._lock:
             self._halted = True
             self._halt_reason = "KILL SWITCH activated"
+            self._emergency = True
+            self._persist()
             self._pending_signals.clear()
             logger.warning("=" * 50)
             logger.warning("  KILL SWITCH ACTIVATED")
@@ -530,12 +585,18 @@ class OrderManager:
     def resume(self) -> dict:
         """Resume trading after a halt (manual action)."""
         with self._lock:
-            if self._halt_reason == "KILL SWITCH activated" and self.open_positions:
+            if self._persistence_failed:
+                return {"halted": True, "reason": "Persistent state failure"}
+            self.reset_daily()
+            if self._emergency and self.open_positions:
                 return {"halted": True, "reason": "Emergency exits pending"}
             if self._daily_pnl <= self._max_daily_loss:
                 return {"halted": True, "reason": "Daily loss limit reached"}
             self._halted = False
             self._halt_reason = ""
+            self._emergency = False
+            if not self._persist():
+                return {"halted": True, "reason": "Persistent state failure"}
             logger.info("Trading RESUMED")
             return {"halted": False}
 
@@ -603,6 +664,8 @@ class OrderManager:
             "connected": self._adapter.is_connected,
             "halted": self._halted,
             "halt_reason": self._halt_reason,
+            "persistence_ready": self._store is not None and not self._persistence_failed,
+            "trading_day": self._trading_day,
             "daily_pnl": round(self._daily_pnl, 2),
             "trade_count": self._trade_count,
             "max_daily_loss": self._max_daily_loss,
