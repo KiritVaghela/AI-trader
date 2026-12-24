@@ -3322,6 +3322,38 @@ def api_connected_paper_instruments():
         return jsonify({"error": "Instrument master unavailable"}), 503
 
 
+@app.route("/api/broker/paper/quote")
+def api_connected_paper_quote():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    symbol = request.args.get("symbol", "")
+    if not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80:
+        return jsonify({"error": "Invalid symbol"}), 400
+    try:
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        import math
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        provider = create_market_data_provider("kite")
+        quote = provider.quotes([symbol]).get(symbol, {})
+        price = float(quote.get("last_price", 0))
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("No valid last price")
+        stamp = quote.get("timestamp")
+        age = None
+        if isinstance(stamp, datetime):
+            stamp = stamp.replace(tzinfo=now.tzinfo) if stamp.tzinfo is None else stamp.astimezone(now.tzinfo)
+            age = (datetime.now(now.tzinfo) - stamp).total_seconds()
+        return jsonify({"symbol": symbol, "last_price": price,
+                        "timestamp": stamp.isoformat() if isinstance(stamp, datetime) else None,
+                        "fresh": age is not None and 0 <= age <= 30,
+                        "session_window": now.weekday() < 5 and 555 <= now.hour * 60 + now.minute < 915,
+                        "indicative_only": True})
+    except Exception as exc:
+        logger.warning("Read-only quote failed: %s", type(exc).__name__)
+        return jsonify({"error": "Last quote unavailable"}), 503
+
+
 @app.route("/api/broker/paper/preview", methods=["POST"])
 def api_connected_paper_preview():
     if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
@@ -3340,8 +3372,14 @@ def api_connected_paper_preview():
                                float(os.getenv("RISK_PER_TRADE", "0.01")))
         return jsonify({"preview": signal, "estimated_cost": signal["entry_premium"] * signal["quantity"],
                         "planned_loss": (signal["entry_premium"] - signal["sl_price"]) * signal["quantity"]})
-    except (ValueError, LookupError):
-        return jsonify({"error": "Instrument, quote or risk validation failed"}), 422
+    except (ValueError, LookupError) as exc:
+        allowed = {"Outside normal market session", "Positive integer lots required",
+                   "Invalid risk configuration", "Active option not uniquely resolved",
+                   "Invalid instrument lot size", "Missing quote timestamp", "Stale quote",
+                   "Two-sided quote required", "Invalid quote", "Insufficient displayed ask quantity",
+                   "Invalid stop or target", "Capital or planned stop-loss budget exceeded",
+                   "Instrument not uniquely resolved"}
+        return jsonify({"error": str(exc) if str(exc) in allowed else "Instrument, quote or risk validation failed"}), 422
     except Exception as exc:
         logger.warning("Paper preview failed: %s", type(exc).__name__)
         return jsonify({"error": "Quote unavailable"}), 503
