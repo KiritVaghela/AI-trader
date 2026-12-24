@@ -28,6 +28,7 @@ from datetime import datetime, date
 from typing import Optional
 from zoneinfo import ZoneInfo
 from broker.session_calendar import entry_open, exit_due, market_open
+from broker.paper_costs import estimate_cost
 
 from broker.base_adapter import (
     BrokerAdapter,
@@ -817,6 +818,8 @@ class OrderManager:
             "persistence_ready": self._store is not None and not self._persistence_failed,
             "trading_day": self._trading_day,
             "daily_pnl": round(self._daily_pnl, 2),
+            "daily_estimated_costs": round(sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day),2),
+            "daily_estimated_net_pnl": round(self._daily_pnl-sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day),2),
             "trade_count": self._trade_count,
             "max_daily_loss": self._max_daily_loss,
             "max_concurrent": self._max_concurrent,
@@ -848,6 +851,8 @@ class OrderManager:
                     "strategy": p.strategy,
                     "entry_price": p.entry_price,
                     "exit_price": p.exit_price,
+                    "estimated_cost": estimate_cost(p.entry_price,p.exit_price,p.quantity),
+                    "estimated_net_pnl": round(p.pnl-estimate_cost(p.entry_price,p.exit_price,p.quantity),2),
                     "pnl": round(p.pnl, 2),
                     "exit_reason": p.exit_reason,
                 }
