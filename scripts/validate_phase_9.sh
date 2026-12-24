@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # No broker credentials or connected deployment required.
 export ENABLE_CONNECTED_PAPER_ENTRY=0
+export ENABLE_AGENT_PAPER_ENTRY=0
+export ENABLE_AGENT_OBSERVATION=0
+export ENABLE_AGENT_STREAM=0
 docker compose -f compose.yaml config --quiet
 # Supply dummy credentials only to render the override, never start it.
 KITE_API_KEY=validation-only KITE_ACCESS_TOKEN=validation-only \
@@ -19,4 +22,4 @@ docker compose -f compose.yaml build backend dashboard
 printf 'FROM ai-trader-backend\nRUN python -m pip install pytest\n' | docker build -t ai-trader-phase9-test -
 docker run --rm --network none --entrypoint sh \
   -e OFFLINE_SANDBOX=1 -e TRADE_MODE=paper -e CONNECTED_PAPER_ONLY=0 \
-  ai-trader-phase9-test -c 'python -m pytest tests/test_execution_safety.py tests/test_kite_market_data.py tests/test_paper_recovery.py tests/test_connected_paper_api.py tests/test_session_calendar.py tests/test_market_agents.py tests/test_agent_pipeline.py tests/test_agent_extensions.py -v'
+  ai-trader-phase9-test -c 'python -m pytest tests/test_execution_safety.py tests/test_kite_market_data.py tests/test_paper_recovery.py tests/test_connected_paper_api.py tests/test_session_calendar.py tests/test_market_agents.py tests/test_agent_pipeline.py tests/test_agent_extensions.py tests/test_snapshot_coverage.py -v'
