@@ -874,6 +874,11 @@ def _scan_kite_observation():
             audit = AgentAudit()
             audit.initialize()
             provider = create_market_data_provider("kite")
+            from strategy.holding_quotes import capture
+            with order_manager._lock:
+                holdings = order_manager.to_dict()["open_positions"]
+            for holding_report in capture(provider, holdings):
+                audit.append({"event":"observation","report":holding_report})
             reports = []
             names = list(dict.fromkeys(n.strip().upper() for n in os.getenv("AGENT_UNDERLYINGS","NIFTY").split(",") if n.strip()))[:5]
             if os.getenv("ENABLE_AGENT_STREAM") == "1" and not _agent_stream_ready(now,names):
