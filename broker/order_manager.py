@@ -116,6 +116,7 @@ class OrderManager:
         self._revision = 0
         self._persistence_failed = False
         self._emergency = False
+        self._entry_requests = {}
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
@@ -164,7 +165,7 @@ class OrderManager:
             return {"version": 1, "trading_day": self._trading_day,
                     "positions": positions, "daily_pnl": self._daily_pnl,
                     "trade_count": self._trade_count, "halted": self._halted,
-                    "halt_reason": self._halt_reason, "emergency": self._emergency}
+                    "halt_reason": self._halt_reason, "emergency": self._emergency, "entry_requests": self._entry_requests.copy()}
 
     def restore_snapshot(self, payload):
         """Restore only into a fresh paper manager; pending signals expire."""
@@ -198,6 +199,7 @@ class OrderManager:
             self._trading_day = date.fromisoformat(payload["trading_day"]).isoformat()
             self._halted = True
             self._halt_reason = payload["halt_reason"] if payload["halted"] else "Recovery requires review"
+            self._entry_requests = dict(payload.get("entry_requests", {}))
             self._emergency = bool(payload.get("emergency", payload["halt_reason"] == "KILL SWITCH activated"))
             self._pending_signals.clear()
 
@@ -328,13 +330,21 @@ class OrderManager:
             # ── Execute ───────────────────────────────────────────────
             return self._execute_entry(signal)
 
-    def enter_connected_paper(self, signal):
+    def enter_connected_paper(self, signal, request_id=None):
         """Explicit manual entry; caller must prepare a fresh server-side quote."""
         with self._lock:
             if self._mode != "paper" or os.getenv("CONNECTED_PAPER_ONLY") != "1":
                 return {"action": "rejected", "reason": "Connected paper required"}
+            if request_id is not None:
+                if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+                    return {"action": "rejected", "reason": "Invalid request ID"}
+                if request_id in self._entry_requests:
+                    return {"action": "duplicate", "order_id": self._entry_requests[request_id]}
             if self._store is None or self._persistence_failed:
                 return {"action": "rejected", "reason": "Persistent state unavailable"}
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            if now.weekday() >= 5 or not 555 <= now.hour * 60 + now.minute < 915:
+                return {"action": "rejected", "reason": "Outside entry window"}
             self.reset_daily()
             if self._trading_day != datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
                 return {"action": "rejected", "reason": "Prior-day positions require resolution"}
@@ -358,7 +368,7 @@ class OrderManager:
                 return {"action": "rejected", "reason": "Capital exposure limit"}
             if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
                 return {"action": "rejected", "reason": "Planned loss budget exceeded"}
-            return self._execute_entry(signal)
+            return self._execute_entry(signal, request_id=request_id)
 
     def confirm_signal(self, index: int) -> dict:
         """
@@ -405,7 +415,7 @@ class OrderManager:
         except (KeyError, TypeError, ValueError, OverflowError):
             return False
 
-    def _execute_entry(self, signal: dict) -> dict:
+    def _execute_entry(self, signal: dict, request_id=None) -> dict:
         """Place the actual entry order via the adapter."""
         symbol = signal["symbol"]
         quantity = signal.get("quantity", signal.get("lots"))
@@ -438,6 +448,8 @@ class OrderManager:
             )
             self._positions.append(pos)
             self._trade_count += 1
+            if request_id is not None:
+                self._entry_requests[request_id] = resp.order_id
             if not self._persist():
                 return {"action": "uncertain", "reason": "Simulated fill not durably recorded", "order_id": resp.order_id}
 
@@ -535,6 +547,8 @@ class OrderManager:
 
                 if self._emergency:
                     self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH")
+                elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and datetime.now(ZoneInfo("Asia/Kolkata")).hour * 60 + datetime.now(ZoneInfo("Asia/Kolkata")).minute >= 915:
+                    self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT")
                 elif current_price <= pos.sl_price:
                     self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
                 elif current_price >= pos.target_price:
