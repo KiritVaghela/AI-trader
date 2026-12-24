@@ -29,3 +29,6 @@ backtest_results/
 # Local Docker secrets
 .env.docker
 .venv312/
+
+# Local operator password hash
+.paper-htpasswd
