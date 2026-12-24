@@ -847,7 +847,7 @@ class OrderManager:
             "trading_day": self._trading_day,
             "daily_pnl": round(self._daily_pnl, 2),
             "daily_estimated_costs": round((sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day)+sum(g["cost"] for g in self._spreads if g["status"]=="CLOSED" and g["exit_time"][:10]==self._trading_day)),2),
-            "daily_estimated_net_pnl": round(self._daily_pnl-sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day),2),
+            "daily_estimated_net_pnl": round(self._daily_pnl-sum(estimate_cost(p.entry_price,p.exit_price,p.quantity) for p in self.closed_positions if p.exit_time and p.exit_time.date().isoformat()==self._trading_day)-sum(g["cost"] for g in self._spreads if g["status"]=="CLOSED" and g["exit_time"][:10]==self._trading_day),2),
             "trade_count": self._trade_count,
             "max_daily_loss": self._max_daily_loss,
             "max_concurrent": self._max_concurrent,
