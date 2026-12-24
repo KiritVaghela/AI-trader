@@ -26,6 +26,7 @@ export default function PaperPage() {
   const [fresh, setFresh] = useState(false);
   const [symbol, setSymbol] = useState("");
   const [query, setQuery] = useState("NIFTY");
+  const [spot, setSpot] = useState<{underlying:string; price:number; timestamp:string|null; fresh:boolean}|null>(null);
   const [expiry, setExpiry] = useState("");
   const [strike, setStrike] = useState("");
   const [side, setSide] = useState("CE");
@@ -78,12 +79,20 @@ export default function PaperPage() {
     status.connected && status.persistence_ready && !status.halted;
   const valid = symbol.startsWith("NFO:") && Number.isSafeInteger(Number(lots)) && Number(lots) > 0;
   const control = fresh && status?.connected_paper && !busy;
-  async function search() {
-    setLoadingQuote(true); setInstruments([]); setPreview(null); setSymbol(""); setExpiry(""); setStrike("");
+  async function search(underlying = query) {
+    setLoadingQuote(true); setInstruments([]); setPreview(null); setQuote(null); setSpot(null); setSymbol(""); setExpiry(""); setStrike("");
     try {
-      const result = await fetchJSON<{instruments: Instrument[]; truncated: boolean}>("/api/broker/paper/instruments?q=" + encodeURIComponent(query.trim()));
+      const result = await fetchJSON<{instruments: Instrument[]; truncated: boolean}>("/api/broker/paper/instruments?q=" + encodeURIComponent(underlying.trim()));
       setInstruments(result.instruments);
-      setExpiry(result.instruments[0]?.expiry ?? "");
+      const firstExpiry = result.instruments[0]?.expiry ?? "";
+      setExpiry(firstExpiry);
+      try {
+        const data = await fetchJSON<{underlying:string; price:number; timestamp:string|null; fresh:boolean}>("/api/broker/paper/spot?underlying="+encodeURIComponent(underlying));
+        setSpot(data);
+        const candidates = result.instruments.filter(i=>i.expiry===firstExpiry && i.side===side);
+        const nearest = candidates.reduce<Instrument|undefined>((best,i)=>!best || Math.abs(i.strike-data.price)<Math.abs(best.strike-data.price)?i:best,undefined);
+        if (nearest) {setStrike(String(nearest.strike));setSymbol(nearest.symbol);}
+      } catch { /* Contracts remain selectable without spot. */ }
       setMessage(result.truncated ? "First 100 matches. Refine search for more specific contracts." : result.instruments.length + " contracts found.");
     } catch { setMessage("Instrument search unavailable."); }
     finally { setLoadingQuote(false); }
@@ -108,6 +117,8 @@ export default function PaperPage() {
   const expiries = [...new Set(instruments.map(i=>i.expiry))].sort();
   const strikes = [...new Set(instruments.filter(i=>i.expiry===expiry && i.side===side).map(i=>i.strike))].sort((a,b)=>a-b);
   const selected = instruments.find(i=>i.symbol===symbol);
+  const atm = spot && strikes.length ? strikes.reduce((best,s)=>Math.abs(s-spot.price)<Math.abs(best-spot.price)?s:best) : null;
+  const moneyness = (s:number) => !spot ? "" : s===atm ? " · ATM (nearest)" : (side==="CE"?s<spot.price:s>spot.price) ? " · ITM" : " · OTM";
   function selectContract(e: string, s: string, t: string) {
     setExpiry(e); setStrike(s); setSide(t); setPreview(null);
     setSymbol(instruments.find(i=>i.expiry===e && String(i.strike)===s && i.side===t)?.symbol ?? "");
@@ -140,7 +151,7 @@ export default function PaperPage() {
       <h2 className="font-semibold">Manual paper BUY</h2>
       <p className="text-slate-400">Search active options or enter an exact NFO symbol. Preview is indicative; the server revalidates the quote and risk on entry.</p>
       <div className="flex flex-wrap gap-2">
-        <select aria-label="Underlying" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={query} disabled={loadingQuote || !!pending || busy} onChange={e=>{setQuery(e.target.value);setInstruments([]);setExpiry("");setStrike("");setSymbol("");setPreview(null);}}>
+        <select aria-label="Underlying" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={query} disabled={!control || loadingQuote || !!pending || busy} onChange={e=>{setQuery(e.target.value);void search(e.target.value);}}>
           {["NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50"].map(n=><option key={n}>{n}</option>)}
         </select>
         <button className={btn} disabled={!control || loadingQuote || !!pending} onClick={()=>void search()}>Load contracts</button>
@@ -151,10 +162,11 @@ export default function PaperPage() {
           <option value="CE">CE — Call</option><option value="PE">PE — Put</option>
         </select>
         <select aria-label="Strike" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={strike} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,e.target.value,side)}>
-          <option value="">Select strike</option>{strikes.map(s=><option key={s} value={s}>{s}</option>)}
+          <option value="">Select strike</option>{strikes.map(s=><option key={s} value={s}>{s}{moneyness(s)}</option>)}
         </select>
         {selected && <span className="p-2">Lot size: {selected.lot_size}</span>}
       </div>
+      {spot && spot.underlying===query && <p className="text-slate-300">{spot.underlying} spot: {money(spot.price)} · ATM: {atm ?? "—"} · {spot.fresh ? "Fresh at retrieval" : "Stale / unknown freshness"} · {spot.timestamp ?? "Timestamp unavailable"}</p>}
       <div className="flex flex-wrap gap-2">
         <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy || loadingQuote} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}/>
         <input aria-label="Lots" className="bg-slate-900 border border-slate-600 p-2 w-24" type="number" min="1" step="1" value={lots} disabled={!!pending || busy || loadingQuote} onChange={e=>{setLots(e.target.value);setPreview(null);}}/>
