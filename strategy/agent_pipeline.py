@@ -31,9 +31,8 @@ def risk_preflight(signal,status,capital,risk_fraction):
     if not isinstance(net,(float,int)) or not isinstance(limit,(float,int)) or not isfinite(net) or not isfinite(limit) or limit>=0:
         return "Missing net risk evidence"
     loss=(entry-sl)*q+estimate_cost(entry,sl,q)
-    if entry*q+estimate_cost(entry,sl,q)>capital+min(0,net) or loss>capital*risk_fraction or net-loss<=limit:
-        return "Estimated risk budget exceeded"
-    return None
+    from strategy.portfolio_risk import Reservation,reserve
+    return reserve([],Reservation(entry*q+estimate_cost(entry,sl,q),loss),capital=capital,risk_fraction=risk_fraction,daily_net=net,daily_limit=limit,trade_count=0,max_trades=1,max_concurrent=1)
 
 def run_cycle(underlying,reports,now):
     """Safe default: produce auditable candidate only, never send orders."""
