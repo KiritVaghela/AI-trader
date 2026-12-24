@@ -62,7 +62,7 @@ def execute_candidate(provider=None,manager=None,decision=None):
         if not side or not symbol or not symbol.startswith("NFO:"):
             return blocked("No executable candidate")
         # One attempt per underlying per five-minute bucket; durable manager dedup.
-        key=f"agent-{now.date()}-NIFTY-{now.hour:02d}-{now.minute//5:02d}"
+        key=f"agent-{now.date()}-{decision['underlying']}-{now.hour:02d}-{now.minute//5:02d}"
         capital=float(os.getenv("INITIAL_CAPITAL","50000"))
         risk=float(os.getenv("RISK_PER_TRADE","0.01"))
         signal=prepare_entry(provider,symbol,1,capital,risk)
