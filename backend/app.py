@@ -3360,6 +3360,9 @@ def api_broker_exit():
 if __name__ == "__main__":
     initialize()
 
+    # Recover durable connected paper state before starting any worker.
+    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        order_manager.initialize_persistence()
     # Connect broker adapter (paper by default)
     order_manager.connect()
 
