@@ -249,6 +249,10 @@ def on_tick(tick: dict):
             "bid": bid,
             "ask": ask,
             "ts": datetime.now().isoformat(),
+            "exchange_ts": pd.Timestamp(tick["timestamp"]).isoformat(),
+            "provider": os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower(),
+            "raw_bid": tick.get("bid_price", 0),
+            "raw_ask": tick.get("ask_price", 0),
         }
         live_price_cache[symbol] = entry
 
