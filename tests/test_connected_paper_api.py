@@ -209,3 +209,22 @@ def test_instrument_request_budget(api):
     response = api[0].get("/api/broker/paper/instruments?q=NIFTY")
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "60"
+
+
+@pytest.mark.parametrize("result,code,action", [
+    (None, 200, "not_found"),
+    ({"action":"duplicate","order_id":"PAPER-test"}, 200, "duplicate"),
+    ({"action":"rejected"}, 409, "rejected"),
+    ({"action":"uncertain"}, 503, "uncertain"),
+])
+def test_pending_status_never_executes(api, monkeypatch, result, code, action):
+    monkeypatch.setenv("ENABLE_CONNECTED_PAPER_ENTRY", "0")
+    api[1].replay_connected_entry.return_value = result
+    response = api[0].post("/api/broker/paper/request-status",
+        json={"symbol":"NFO:TESTCE","lots":1},
+        headers={"Idempotency-Key":"pending-test"})
+    assert response.status_code == code
+    assert response.get_json()["action"] == action
+    api[1].replay_connected_entry.assert_called_once_with("pending-test","NFO:TESTCE",1)
+    api[2].assert_not_called()
+    api[1].enter_connected_paper.assert_not_called()
