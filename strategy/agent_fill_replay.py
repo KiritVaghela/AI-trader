@@ -6,6 +6,7 @@ from datetime import datetime
 from math import isfinite
 from broker.session_calendar import entry_open,market_open,exit_due
 from broker.paper_costs import estimate_cost
+from strategy.agent_pipeline import risk_preflight
 
 @dataclass(frozen=True)
 class Quote:
@@ -63,8 +64,9 @@ def backtest(frames,quantity,capital=50000,risk_fraction=.01,max_trades=5,max_da
             continue
         sl=round(quote.ask*.85,2)
         target=round(quote.ask*1.5,2)
-        cost=estimate_cost(quote.ask,sl,quantity)
-        if 0<sl<quote.ask<target and quote.ask*quantity+cost<=capital+min(0,net) and (quote.ask-sl)*quantity+cost<=capital*risk_fraction and daily_net-((quote.ask-sl)*quantity+cost)>max_daily_loss:
+        signal={"quantity":quantity,"entry_premium":quote.ask,"sl_price":sl}
+        status={"connected":True,"persistence_ready":True,"daily_estimated_net_pnl":daily_net,"max_daily_loss":max_daily_loss}
+        if 0<sl<quote.ask<target and risk_preflight(signal,status,capital,risk_fraction) is None:
             holding={"symbol":quote.symbol,"time":now,"entry":quote.ask,"sl":sl,"target":target,"peak":quote.ask}
             count+=1
     return {"trades":trades,"net_pnl":net,"unresolved":holding}
