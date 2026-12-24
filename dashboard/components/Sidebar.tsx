@@ -13,7 +13,8 @@ import { useFullscreenPnl } from "@/app/providers";
 
 const nav = [
   { href: "/",         label: "DASHBOARD",   icon: LayoutDashboard },
-  { href: "/live",     label: "LIVE",        icon: Radio },
+  { href: "/paper",    label: "CONNECTED PAPER", icon: Radio },
+  { href: "/live",     label: "LEGACY MONITOR", icon: Radio },
   { href: "/trades",   label: "TRADES",      icon: List },
   { href: "/backtest", label: "BACKTEST",     icon: FlaskConical },
   { href: "/charts",   label: "CHARTS",       icon: BarChart2 },
@@ -104,7 +105,7 @@ export default function Sidebar() {
 
       {/* Mode toggle */}
       <div className="px-3 py-3" style={{ borderTop: '1px solid #252a33' }}>
-        <p className="text-[8px] uppercase tracking-[2px] mb-2 px-1" style={{ color: '#3d4450' }}>TRADING MODE</p>
+        <p className="text-[8px] uppercase tracking-[2px] mb-2 px-1" style={{ color: '#3d4450' }}>LEGACY SIMULATION VIEW</p>
         <div className="flex" style={{ border: '1px solid #252a33', background: '#0e1117' }}>
           <button
             onClick={() => setMode("test")}
@@ -125,11 +126,11 @@ export default function Sidebar() {
               color: mode === "live" ? '#000' : '#5a6270',
             }}
           >
-            LIVE
+            MARKET
           </button>
         </div>
         <p className="text-[8px] mt-1.5 px-1" style={{ color: mode === "live" ? '#ff3e3e' : '#3d4450' }}>
-          {mode === "live" ? "⚠ REAL EXECUTIONS VIA ZERODHA" : "SIMULATED PAPER TRADES ONLY"}
+          {mode === "live" ? "MARKET DATA VIEW — NOT REAL EXECUTION" : "SIMULATION VIEW — LIVE ORDERS LOCKED"}
         </p>
       </div>
 
