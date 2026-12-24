@@ -2,6 +2,7 @@
 Both legs are represented by one durable transaction; no broker calls.
 """
 import json
+import os
 from sqlalchemy import text
 from strategy.defined_risk_spread import credit_vertical
 from broker.session_calendar import entry_open,market_open
@@ -18,6 +19,8 @@ class SpreadLedger:
                 status TEXT NOT NULL CHECK(status IN ('OPEN','CLOSED')))"""))
 
     def enter(self,key,short,long,lots,now,max_loss):
+        if os.getenv('OFFLINE_SANDBOX') != '1' or os.getenv('CONNECTED_PAPER_ONLY') == '1':
+            raise RuntimeError('Experimental spreads require isolated offline sandbox')
         if not entry_open(now) or not isinstance(key,str) or not 1<=len(key)<=128 or not isfinite(max_loss) or max_loss<=0:
             raise ValueError("Invalid entry")
         preview=credit_vertical(short,long,lots,now)
@@ -25,7 +28,11 @@ class SpreadLedger:
             raise ValueError("Spread risk exceeds budget")
         payload=dict(preview,entry_time=now.isoformat(),expiry=short.expiry.isoformat())
         with self.engine.begin() as c:
+            c.execute(text("SELECT pg_advisory_xact_lock(711011)"))
             c.execute(text("LOCK TABLE experimental_paper_spreads IN EXCLUSIVE MODE"))
+            state=c.execute(text("SELECT payload FROM connected_paper_state WHERE state_id = 'kite-paper'")).scalar_one_or_none()
+            if state is not None:
+                raise RuntimeError("Spread ledger cannot coexist with connected paper portfolio")
             existing=c.execute(text("SELECT payload FROM experimental_paper_spreads WHERE request_id=:key"),{"key":key}).scalar_one_or_none()
             if existing is not None:
                 if existing!=payload:
