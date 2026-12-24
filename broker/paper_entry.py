@@ -7,6 +7,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def prepare_entry(provider, symbol, lots, capital, risk_fraction, now=None):
+    fixed_clock = now is not None
     now = now or datetime.now(IST)
     if now.weekday() >= 5 or not 555 <= now.hour * 60 + now.minute < 930:
         raise ValueError("Outside normal market session")
@@ -31,7 +32,8 @@ def prepare_entry(provider, symbol, lots, capital, risk_fraction, now=None):
     if not isinstance(stamp, datetime):
         raise ValueError("Missing quote timestamp")
     stamp = stamp.replace(tzinfo=IST) if stamp.tzinfo is None else stamp.astimezone(IST)
-    if not 0 <= (now - stamp).total_seconds() <= 30:
+    received_at = now if fixed_clock else datetime.now(IST)
+    if not 0 <= (received_at - stamp).total_seconds() <= 30:
         raise ValueError("Stale quote")
     depth = quote.get("depth") or {}
     asks, bids = depth.get("sell") or [], depth.get("buy") or []
