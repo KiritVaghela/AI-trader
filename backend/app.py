@@ -787,6 +787,12 @@ def _backfill_candles_if_stale():
 def scan_market():
     """Run one scan cycle — compute features, check signals, score trades."""
     global state
+    if os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite":
+        # Collector integration is experimental; do not generate signals from
+        # an unvalidated mixture of Kite and legacy TrueData features.
+        state["trade_suggestions"] = []
+        state["status"] = "idle"
+        return
     if os.getenv("OFFLINE_SANDBOX") == "1":
         state["trade_suggestions"] = []
         state["status"] = "idle"
