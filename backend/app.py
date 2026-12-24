@@ -850,10 +850,13 @@ def _agent_stream_ready(now,names,held_symbols=()):
     if _agent_stream_provider is None:
         provider = create_market_data_provider("kite")
         generation = _agent_quote_cache.reset()
+        def on_reset():
+            nonlocal generation
+            generation = _agent_quote_cache.reset()
         def on_tick(tick):
             _agent_quote_cache.put(generation,tick)
             _agent_tick_trigger.on_tick(tick)
-        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),on_tick)
+        provider.stream(sorted(set([INDEX_SPOTS.get(n,"NSE:"+n) for n in names]+list(held_symbols))),on_tick,on_reset=on_reset)
         _agent_stream_provider = provider
         _agent_stream_day = now.date()
     missing=set(held_symbols)-set(_agent_stream_provider._stream_mapping.values())
