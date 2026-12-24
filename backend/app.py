@@ -62,6 +62,8 @@ def protect_connected_broker_api():
         return jsonify({"error": "Untrusted browser origin"}), 403
     if request.headers.get("Sec-Fetch-Site") == "cross-site":
         return jsonify({"error": "Cross-site broker request blocked"}), 403
+    if request.path in ("/api/broker/auth/login_url", "/api/broker/auth/callback", "/api/broker/connect"):
+        return jsonify({"error": "Broker authentication and connection changes disabled in connected paper"}), 409
     if request.method == "POST" and not request.is_json:
         return jsonify({"error": "JSON content type required"}), 415
     # Global per-process budgets deliberately avoid trusting forwarded IP headers.
@@ -3376,7 +3378,8 @@ def api_connected_paper_spot():
         else:
             stamp, fresh = None, False
         return jsonify({"underlying": underlying, "price": price,
-                        "timestamp": stamp.isoformat() if stamp else None, "fresh": fresh})
+                        "timestamp": stamp.isoformat() if stamp else None, "fresh": fresh,
+                        "market_open": market_open(now)})
     except Exception as exc:
         logger.warning("Spot quote failed: %s", type(exc).__name__)
         return jsonify({"error": "Spot quote unavailable"}), 503
@@ -3569,8 +3572,15 @@ def api_broker_reject_signal():
 def api_broker_exit():
     """Manually exit a specific position by order_id."""
     body = request.get_json(force=True) if request.is_json else {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "JSON object required"}), 400
     order_id = body.get("order_id", "")
+    if not isinstance(order_id, str) or not order_id:
+        return jsonify({"error": "order_id required"}), 400
     if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+        from zoneinfo import ZoneInfo
+        if os.getenv("OFFLINE_SANDBOX") == "1" or not market_open(datetime.now(ZoneInfo("Asia/Kolkata"))):
+            return jsonify({"error": "Outside configured exit session; position retained"}), 409
         pos = next((p for p in order_manager.open_positions if p.order_id == order_id), None)
         if pos is None:
             return jsonify({"error": "Open position not found"}), 404
