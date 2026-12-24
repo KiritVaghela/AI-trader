@@ -121,6 +121,7 @@ class OrderManager:
         self._persistence_failed = False
         self._emergency = False
         self._entry_requests = {}
+        self._spreads = []
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
@@ -167,7 +168,7 @@ class OrderManager:
                         row[key] = row[key].isoformat()
                 positions.append(row)
             return {"version": 1, "trading_day": self._trading_day,
-                    "positions": positions, "daily_pnl": self._daily_pnl,
+                    "positions": positions, "spreads": __import__("copy").deepcopy(self._spreads), "daily_pnl": self._daily_pnl,
                     "trade_count": self._trade_count, "halted": self._halted,
                     "halt_reason": self._halt_reason, "emergency": self._emergency, "entry_requests": self._entry_requests.copy()}
 
@@ -197,6 +198,8 @@ class OrderManager:
                 Position(symbol=p.symbol, quantity=p.quantity, average_price=p.entry_price,
                          last_price=p.current_price, order_id=p.order_id)
                 for p in positions if p.status == "OPEN"])
+            from strategy.spread_lifecycle import validate_groups
+            self._spreads = validate_groups(payload.get("spreads", []))
             self._positions = positions
             self._daily_pnl = pnl
             self._trade_count = count
@@ -260,7 +263,7 @@ class OrderManager:
         """Call at start of each trading day to reset counters."""
         with self._lock:
             today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
-            if today <= self._trading_day or self.open_positions or self._persistence_failed:
+            if today <= self._trading_day or self.open_positions or self.open_spreads or self._persistence_failed:
                 return False
             self._trading_day = today
             self._daily_pnl = 0.0
@@ -287,6 +290,8 @@ class OrderManager:
         with self._lock:
             if os.getenv("CONNECTED_PAPER_ONLY") == "1":
                 return {"action": "rejected", "reason": "Use validated connected entry"}
+            if self.open_spreads:
+                return {"action":"rejected","reason":"Open spread exposure"}
             if not self._valid_signal(signal):
                 return {"action": "rejected", "reason": "Invalid signal quantity or price"}
             # ── Safety checks ─────────────────────────────────────────
@@ -441,6 +446,8 @@ class OrderManager:
                          last_price=p.current_price, order_id=p.order_id, pnl=p.pnl)
                 for p in positions if p.status == "OPEN"])
             self._adapter = adapter
+            from strategy.spread_lifecycle import validate_groups
+            self._spreads = validate_groups(candidate.get("spreads", []))
             self._positions = positions
             self._daily_pnl = candidate["daily_pnl"]
             self._trade_count = candidate["trade_count"]
@@ -453,6 +460,20 @@ class OrderManager:
             self._halted = True
             self._halt_reason = "Committed state requires reload"
             return False
+
+    @property
+    def open_spreads(self):
+        return [s for s in self._spreads if s["status"]=="OPEN"]
+
+    def enter_spread(self, short, long, lots, request_id):
+        from strategy.spread_lifecycle import enter
+        with self._lock:
+            return enter(self,short,long,lots,request_id)
+
+    def exit_spread(self, order_id, short, long, reason="MANUAL"):
+        from strategy.spread_lifecycle import close
+        with self._lock:
+            return close(self,order_id,short,long,reason)
 
     def _commit_paper_entry(self, signal, request_id):
         if not self._adapter.is_connected:
@@ -746,7 +767,7 @@ class OrderManager:
             self.reset_daily()
             if self._persistence_failed:
                 return {"halted": True, "reason": "Persistent state failure"}
-            if self._emergency and self.open_positions:
+            if self._emergency and (self.open_positions or self.open_spreads):
                 return {"halted": True, "reason": "Emergency exits pending"}
             if self._daily_pnl <= self._max_daily_loss:
                 return {"halted": True, "reason": "Daily loss limit reached"}
@@ -865,5 +886,7 @@ class OrderManager:
                 }
                 for p in self.closed_positions
             ],
+            "open_spreads": __import__("copy").deepcopy(self.open_spreads),
+            "closed_spreads": __import__("copy").deepcopy([s for s in self._spreads if s["status"]=="CLOSED"]),
             "pending_signals": self._pending_signals,
         }
