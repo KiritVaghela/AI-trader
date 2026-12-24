@@ -107,3 +107,31 @@ def test_concurrent_duplicate_requests(setup):
     assert sum(r["action"] == "executed" for r in results) == 1
     assert sum(r["action"] == "duplicate" for r in results) == 3
     assert manager.trade_count == 1
+
+
+def test_failed_commit_does_not_publish_holding(setup):
+    manager, store = setup
+    store.fail = True
+    result = manager.enter_connected_paper(signal(), request_id="failed")
+    assert result["action"] == "uncertain"
+    assert manager.trade_count == 0
+    assert not manager.open_positions
+    assert not manager.adapter.get_positions()
+
+
+def test_request_payload_conflict(setup):
+    manager, store = setup
+    assert manager.enter_connected_paper(signal(), request_id="key")["action"] == "executed"
+    changed = dict(signal(), quantity=130)
+    result = manager.enter_connected_paper(changed, request_id="key")
+    assert result["action"] == "rejected"
+    assert manager.trade_count == 1
+
+
+def test_failed_exit_commit_preserves_holding(setup):
+    manager, store = setup
+    result = manager.enter_connected_paper(signal(), request_id="entry")
+    store.fail = True
+    assert manager.exit_position(result["order_id"], price=19)["action"] == "uncertain"
+    assert len(manager.open_positions) == 1
+    assert manager.daily_pnl == 0
