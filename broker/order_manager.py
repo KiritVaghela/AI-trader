@@ -234,6 +234,33 @@ class OrderManager:
             # ── Execute ───────────────────────────────────────────────
             return self._execute_entry(signal)
 
+    def enter_connected_paper(self, signal):
+        """Explicit manual entry; caller must prepare a fresh server-side quote."""
+        with self._lock:
+            if self._mode != "paper" or os.getenv("CONNECTED_PAPER_ONLY") != "1":
+                return {"action": "rejected", "reason": "Connected paper required"}
+            if not self._valid_signal(signal):
+                return {"action": "rejected", "reason": "Invalid signal"}
+            if self._halted or self._daily_pnl <= self._max_daily_loss:
+                return {"action": "rejected", "reason": "Risk halt"}
+            if self._trade_count >= self._max_trades or len(self.open_positions) >= self._max_concurrent:
+                return {"action": "rejected", "reason": "Trade or position limit reached"}
+            if any(p.symbol == signal["symbol"] or p.direction == signal["direction"] for p in self.open_positions):
+                return {"action": "rejected", "reason": "Duplicate position"}
+            capital = float(os.getenv("INITIAL_CAPITAL", "50000"))
+            risk = float(os.getenv("RISK_PER_TRADE", "0.01"))
+            exposure = sum(p.entry_price * p.quantity for p in self.open_positions)
+            planned_loss = sum(max(0, p.entry_price - p.sl_price) * p.quantity for p in self.open_positions)
+            quantity = signal["quantity"]
+            cost = signal["entry_premium"] * quantity
+            loss = (signal["entry_premium"] - signal["sl_price"]) * quantity
+            available = capital + min(0, self._daily_pnl)
+            if not math.isfinite(capital) or not 0 < risk <= 1 or exposure + cost > available:
+                return {"action": "rejected", "reason": "Capital exposure limit"}
+            if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
+                return {"action": "rejected", "reason": "Planned loss budget exceeded"}
+            return self._execute_entry(signal)
+
     def confirm_signal(self, index: int) -> dict:
         """
         Confirm a pending signal (manual mode). Called from dashboard.
