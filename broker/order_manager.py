@@ -54,6 +54,8 @@ class ManagedPosition:
     target_price: float
     sl_order_id: Optional[str] = None  # broker's SL order ID
     current_price: float = 0.0
+    peak_price: float = 0.0
+    quote_time: Optional[datetime] = None
     pnl: float = 0.0
     status: str = "OPEN"               # OPEN, CLOSED
     exit_time: Optional[datetime] = None
@@ -330,6 +332,7 @@ class OrderManager:
                 entry_time=datetime.now(),
                 entry_price=fill_price,
                 current_price=fill_price,
+                peak_price=fill_price,
                 quantity=quantity,
                 sl_price=signal.get("sl_price", fill_price * 0.85),
                 target_price=signal.get("target_price", fill_price * 1.50),
@@ -425,12 +428,18 @@ class OrderManager:
                 if pos.symbol != symbol or pos.status != "OPEN":
                     continue
                 pos.current_price = current_price
+                pos.quote_time = datetime.now()
+                pos.peak_price = max(pos.peak_price, current_price)
                 pos.pnl = (current_price - pos.entry_price) * pos.quantity
 
-                if current_price <= pos.sl_price:
+                if self._halt_reason == "KILL SWITCH activated":
+                    self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH")
+                elif current_price <= pos.sl_price:
                     self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
                 elif current_price >= pos.target_price:
                     self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT")
+                elif pos.peak_price >= pos.entry_price * 1.10:
+                    pos.sl_price = max(pos.sl_price, round(pos.peak_price * 0.95, 2))
 
     # ── Safety ────────────────────────────────────────────────────────
 
@@ -450,6 +459,9 @@ class OrderManager:
             results = []
             for pos in self._positions:
                 if pos.status == "OPEN":
+                    if os.getenv("CONNECTED_PAPER_ONLY") == "1":
+                        results.append({"action": "rejected", "reason": "Awaiting fresh bid", "order_id": pos.order_id})
+                        continue
                     result = self.exit_position(pos.order_id, price=pos.current_price, reason="KILL_SWITCH")
                     results.append(result)
 
@@ -468,6 +480,8 @@ class OrderManager:
     def resume(self) -> dict:
         """Resume trading after a halt (manual action)."""
         with self._lock:
+            if self._halt_reason == "KILL SWITCH activated" and self.open_positions:
+                return {"halted": True, "reason": "Emergency exits pending"}
             if self._daily_pnl <= self._max_daily_loss:
                 return {"halted": True, "reason": "Daily loss limit reached"}
             self._halted = False
