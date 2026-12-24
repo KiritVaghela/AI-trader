@@ -12,6 +12,7 @@ Positions are tracked in-memory and persisted to the JSONL trade log.
 from __future__ import annotations
 
 import uuid
+import math
 from datetime import datetime
 from typing import Optional
 
@@ -63,6 +64,25 @@ class PaperAdapter(BrokerAdapter):
     def place_order(self, request: OrderRequest) -> OrderResponse:
         order_id = f"PAPER-{uuid.uuid4().hex[:12]}"
         now = datetime.now()
+
+        def reject(reason):
+            return OrderResponse(order_id=order_id, status=OrderStatus.REJECTED, message=reason)
+
+        if not self._authenticated:
+            return reject("Paper adapter not authenticated")
+        if type(request.quantity) is not int or request.quantity <= 0:
+            return reject("Quantity must be a positive integer")
+        if not isinstance(request.price, (int, float)) or not math.isfinite(request.price) or request.price <= 0:
+            return reject("Positive finite fill price required")
+        if request.order_type not in (OrderType.MARKET, OrderType.LIMIT):
+            return reject("Unsupported simulated order type")
+        if request.side not in (OrderSide.BUY, OrderSide.SELL):
+            return reject("Invalid order side")
+        if request.side == OrderSide.SELL:
+            matching = [p for p in self._positions.values()
+                        if p.symbol == request.symbol and p.quantity > 0]
+            if len(matching) != 1 or matching[0].quantity < request.quantity:
+                return reject("Insufficient or ambiguous paper position")
 
         # Paper orders fill instantly at the requested price (or last known)
         fill_price = request.price if request.price > 0 else 0.0
