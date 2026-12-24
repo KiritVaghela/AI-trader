@@ -135,3 +135,27 @@ def test_failed_exit_commit_preserves_holding(setup):
     assert manager.exit_position(result["order_id"], price=19)["action"] == "uncertain"
     assert len(manager.open_positions) == 1
     assert manager.daily_pnl == 0
+
+
+def test_api_replay_without_quote_after_restart(setup):
+    manager, store = setup
+    intent = {"symbol": "NFO:TESTCE", "lots": 1}
+    prepared = dict(signal(), api_intent=intent)
+    assert manager.replay_connected_entry("api-key", **intent) is None
+    result = manager.enter_connected_paper(prepared, request_id="api-key")
+    assert result["action"] == "executed"
+    restored = OrderManager()
+    restored.initialize_persistence(store)
+    restored.connect()
+    assert restored.replay_connected_entry("api-key", **intent) == {
+        "action": "duplicate", "order_id": result["order_id"]}
+    assert restored.replay_connected_entry("api-key", "NFO:TESTCE", 2)["action"] == "rejected"
+    assert restored.trade_count == 1
+
+
+def test_api_replay_fails_closed_on_persistence_failure(setup):
+    manager, store = setup
+    store.fail = True
+    prepared = dict(signal(), api_intent={"symbol": "NFO:TESTCE", "lots": 1})
+    assert manager.enter_connected_paper(prepared, request_id="failed-api")["action"] == "uncertain"
+    assert manager.replay_connected_entry("failed-api", "NFO:TESTCE", 1)["action"] == "uncertain"
