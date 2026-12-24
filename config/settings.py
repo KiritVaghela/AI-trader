@@ -92,7 +92,6 @@ MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "50"))
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "50000"))
 RISK_PER_TRADE = float(os.getenv("RISK_PER_TRADE", "0.01"))
 MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
-MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "0.05"))
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.6"))
 
 # ── Model Paths ───────────────────────────────────────────────────────────────
@@ -149,7 +148,7 @@ STRAT_PROB_SCALE = 0.06             # normalize strat_prob raw output to [0,1] w
 # ── Broker Execution ─────────────────────────────────────────────────────────
 TRADE_MODE = os.getenv("TRADE_MODE", "paper")              # "paper" or "zerodha"
 ORDER_CONFIRMATION = os.getenv("ORDER_CONFIRMATION", "auto")  # "auto" or "manual"
-MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "-5000"))
+MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "-5000"))  # signed INR amount
 MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
 
 # Zerodha Kite Connect (only needed when TRADE_MODE=zerodha)
