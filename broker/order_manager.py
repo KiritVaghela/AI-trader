@@ -332,6 +332,18 @@ class OrderManager:
             # ── Execute ───────────────────────────────────────────────
             return self._execute_entry(signal)
 
+    def replay_connected_entry(self, request_id, symbol, lots):
+        """Read committed request intent without requiring a new market quote."""
+        with self._lock:
+            if self._persistence_failed or self._store is None:
+                return {"action": "uncertain", "reason": "Persistent state unavailable"}
+            prior = self._entry_requests.get(request_id)
+            if prior is None:
+                return None
+            if not isinstance(prior, dict) or prior.get("api_intent") != {"symbol": symbol, "lots": lots}:
+                return {"action": "rejected", "reason": "Request ID payload conflict"}
+            return {"action": "duplicate", "order_id": prior["order_id"]}
+
     def enter_connected_paper(self, signal, request_id=None):
         """Explicit manual entry; caller must prepare a fresh server-side quote."""
         with self._lock:
@@ -346,7 +358,7 @@ class OrderManager:
                     return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
                 if request_id in self._entry_requests:
                     prior = self._entry_requests[request_id]
-                    if not isinstance(prior, dict) or prior["intent"] != self._entry_intent(signal):
+                    if not isinstance(prior, dict) or prior["intent"] != self._entry_intent(signal) or prior.get("api_intent") != signal.get("api_intent"):
                         return {"action": "rejected", "reason": "Request ID payload conflict"}
                     return {"action": "duplicate", "order_id": prior["order_id"]}
             if self._store is None or self._persistence_failed:
@@ -437,7 +449,7 @@ class OrderManager:
         row["entry_time"] = pos.entry_time.isoformat()
         candidate["positions"].append(row)
         candidate["trade_count"] += 1
-        candidate["entry_requests"][request_id] = {"order_id": order_id, "intent": self._entry_intent(signal)}
+        candidate["entry_requests"][request_id] = {"order_id": order_id, "intent": self._entry_intent(signal), "api_intent": signal.get("api_intent")}
         if not self._commit_candidate(candidate):
             return {"action": "uncertain", "reason": "Reload durable state before retry"}
         return {"action": "executed", "order_id": order_id, "fill_price": price}
