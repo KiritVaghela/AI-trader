@@ -82,7 +82,14 @@ class OrderManager:
         if not float("-inf") < self._max_daily_loss < 0:
             raise ValueError("MAX_DAILY_LOSS must be a finite negative INR amount")
         self._max_concurrent = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
+        self._max_trades = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
+        if self._max_concurrent < 1 or self._max_trades < 1:
+            raise ValueError("Position and trade limits must be positive")
         self._confirmation_mode = os.getenv("ORDER_CONFIRMATION", "auto").lower()
+        if self._confirmation_mode not in ("manual", "auto"):
+            raise ValueError("Invalid confirmation mode")
+        if self._mode not in ("paper", "zerodha"):
+            raise ValueError("Invalid trade mode")
 
         # Initialize the appropriate adapter
         if self._mode == "zerodha":
@@ -97,7 +104,7 @@ class OrderManager:
         self._halted: bool = False      # set by kill switch or max loss
         self._halt_reason: str = ""
         self._pending_signals: list[dict] = []  # for manual confirmation mode
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
@@ -190,6 +197,9 @@ class OrderManager:
                 logger.warning(f"HALT: {self._halt_reason}")
                 return {"action": "rejected", "reason": self._halt_reason}
 
+            if self._trade_count >= self._max_trades:
+                return {"action": "rejected", "reason": "Daily trade limit reached"}
+
             # 3. Concurrent position limit?
             open_count = len(self.open_positions)
             if open_count >= self._max_concurrent:
@@ -227,6 +237,12 @@ class OrderManager:
             if index < 0 or index >= len(self._pending_signals):
                 return {"action": "rejected", "reason": "Invalid signal index"}
             signal = self._pending_signals.pop(index)
+            if self._halted or self._daily_pnl <= self._max_daily_loss:
+                return {"action": "rejected", "reason": "Trading halted or loss limit reached"}
+            if self._trade_count >= self._max_trades or len(self.open_positions) >= self._max_concurrent:
+                return {"action": "rejected", "reason": "Trade or position limit reached"}
+            if any(p.direction == signal.get("direction") for p in self.open_positions):
+                return {"action": "rejected", "reason": "Duplicate direction"}
             return self._execute_entry(signal)
 
     def reject_signal(self, index: int) -> dict:
@@ -368,6 +384,7 @@ class OrderManager:
         with self._lock:
             self._halted = True
             self._halt_reason = "KILL SWITCH activated"
+            self._pending_signals.clear()
             logger.warning("=" * 50)
             logger.warning("  KILL SWITCH ACTIVATED")
             logger.warning("=" * 50)
