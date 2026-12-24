@@ -31,6 +31,7 @@ export default function PaperPage() {
   const [side, setSide] = useState("CE");
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [quote, setQuote] = useState<{symbol:string; last_price:number; timestamp:string|null; fresh:boolean; session_window:boolean}|null>(null);
   const [loadingQuote, setLoadingQuote] = useState(false);
   const [lots, setLots] = useState("1");
   const [busy, setBusy] = useState(false);
@@ -87,6 +88,13 @@ export default function PaperPage() {
     } catch { setMessage("Instrument search unavailable."); }
     finally { setLoadingQuote(false); }
   }
+  async function viewQuote() {
+    setLoadingQuote(true); setQuote(null);
+    try {
+      setQuote(await fetchJSON("/api/broker/paper/quote?symbol="+encodeURIComponent(symbol)));
+    } catch { setMessage("Last quote unavailable."); }
+    finally { setLoadingQuote(false); }
+  }
   async function previewOrder() {
     setLoadingQuote(true); setPreview(null);
     try {
@@ -132,17 +140,17 @@ export default function PaperPage() {
       <h2 className="font-semibold">Manual paper BUY</h2>
       <p className="text-slate-400">Search active options or enter an exact NFO symbol. Preview is indicative; the server revalidates the quote and risk on entry.</p>
       <div className="flex flex-wrap gap-2">
-        <select aria-label="Underlying" className="bg-slate-900 border border-slate-600 p-2" value={query} disabled={loadingQuote || !!pending || busy} onChange={e=>{setQuery(e.target.value);setInstruments([]);setExpiry("");setStrike("");setSymbol("");setPreview(null);}}>
+        <select aria-label="Underlying" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={query} disabled={loadingQuote || !!pending || busy} onChange={e=>{setQuery(e.target.value);setInstruments([]);setExpiry("");setStrike("");setSymbol("");setPreview(null);}}>
           {["NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50"].map(n=><option key={n}>{n}</option>)}
         </select>
         <button className={btn} disabled={!control || loadingQuote || !!pending} onClick={()=>void search()}>Load contracts</button>
-        <select aria-label="Expiry" className="bg-slate-900 border border-slate-600 p-2" value={expiry} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(e.target.value,"",side)}>
+        <select aria-label="Expiry" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={expiry} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(e.target.value,"",side)}>
           <option value="">Select expiry</option>{expiries.map(e=><option key={e}>{e}</option>)}
         </select>
-        <select aria-label="Option type" className="bg-slate-900 border border-slate-600 p-2" value={side} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,strike,e.target.value)}>
+        <select aria-label="Option type" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={side} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,strike,e.target.value)}>
           <option value="CE">CE — Call</option><option value="PE">PE — Put</option>
         </select>
-        <select aria-label="Strike" className="bg-slate-900 border border-slate-600 p-2" value={strike} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,e.target.value,side)}>
+        <select aria-label="Strike" className="bg-slate-900 border border-slate-600 p-2 rounded appearance-none" value={strike} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,e.target.value,side)}>
           <option value="">Select strike</option>{strikes.map(s=><option key={s} value={s}>{s}</option>)}
         </select>
         {selected && <span className="p-2">Lot size: {selected.lot_size}</span>}
@@ -150,10 +158,13 @@ export default function PaperPage() {
       <div className="flex flex-wrap gap-2">
         <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy || loadingQuote} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}/>
         <input aria-label="Lots" className="bg-slate-900 border border-slate-600 p-2 w-24" type="number" min="1" step="1" value={lots} disabled={!!pending || busy || loadingQuote} onChange={e=>{setLots(e.target.value);setPreview(null);}}/>
+        <button className={btn} disabled={!control || !valid || loadingQuote || !!pending} onClick={()=>void viewQuote()}>View last price</button>
         <button className={btn} disabled={!control || !valid || loadingQuote || !!pending} onClick={()=>void previewOrder()}>Preview quote</button>
         <button className={btn} disabled={!ready || !valid || busy || !!pending || loadingQuote || !preview} onClick={enter}>Paper BUY</button>
         {pending && <button className={btn} disabled={!control || !status?.entry_enabled} onClick={()=>void command("/api/broker/paper/enter",{symbol:pending.symbol,lots:pending.lots},pending)}>Retry same request</button>}
       </div>
+      {quote && quote.symbol===symbol && <div className="border border-slate-700 p-3 rounded"><p>Last traded price: ₹{money(quote.last_price)} — indicative only</p><p>Exchange timestamp: {quote.timestamp ?? "Unknown"}</p><p>{quote.fresh ? "Fresh at retrieval" : "Stale or unknown freshness"} · {quote.session_window ? "Within configured entry window (calendar not verified)" : "Outside configured entry window"}</p></div>}
+      {status?.connected_paper && !status.entry_enabled && <p className="text-amber-400">Paper entry disabled by deployment configuration.</p>}
       {preview && <div className="border border-slate-700 p-3 rounded">
         <p>Indicative quote — not a guaranteed fill</p>
         <p>Lot size: {preview.preview.lot_size} · Quantity: {preview.preview.quantity}</p>
