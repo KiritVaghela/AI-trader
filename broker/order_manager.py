@@ -21,9 +21,10 @@ import os
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from datetime import datetime, date
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from broker.base_adapter import (
     BrokerAdapter,
@@ -110,10 +111,59 @@ class OrderManager:
         self._halt_reason: str = ""
         self._pending_signals: list[dict] = []  # for manual confirmation mode
         self._lock = threading.RLock()
+        self._trading_day = datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
 
         logger.info(f"OrderManager initialized: mode={self._mode}, "
                     f"max_loss=₹{self._max_daily_loss}, max_concurrent={self._max_concurrent}, "
                     f"confirmation={self._confirmation_mode}")
+
+    def snapshot(self):
+        with self._lock:
+            positions = []
+            for pos in self._positions:
+                row = asdict(pos)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row[key] is not None:
+                        row[key] = row[key].isoformat()
+                positions.append(row)
+            return {"version": 1, "trading_day": self._trading_day,
+                    "positions": positions, "daily_pnl": self._daily_pnl,
+                    "trade_count": self._trade_count, "halted": self._halted,
+                    "halt_reason": self._halt_reason}
+
+    def restore_snapshot(self, payload):
+        """Restore only into a fresh paper manager; pending signals expire."""
+        with self._lock:
+            if self._positions or self._mode != "paper" or payload["version"] != 1:
+                raise RuntimeError("Invalid paper recovery context")
+            positions = []
+            for row in payload["positions"]:
+                row = dict(row)
+                for key in ("entry_time", "exit_time", "quote_time"):
+                    if row.get(key) is not None:
+                        row[key] = datetime.fromisoformat(row[key])
+                pos = ManagedPosition(**row)
+                if pos.status not in ("OPEN", "CLOSED") or pos.quantity <= 0:
+                    raise ValueError("Invalid recovered position")
+                pos.quote_time = None
+                positions.append(pos)
+            if len({p.order_id for p in positions}) != len(positions):
+                raise ValueError("Duplicate recovered order IDs")
+            pnl = float(payload["daily_pnl"])
+            count = payload["trade_count"]
+            if not math.isfinite(pnl) or type(count) is not int or count < 0:
+                raise ValueError("Invalid recovered risk counters")
+            self._adapter.restore_positions([
+                Position(symbol=p.symbol, quantity=p.quantity, average_price=p.entry_price,
+                         last_price=p.current_price, order_id=p.order_id)
+                for p in positions if p.status == "OPEN"])
+            self._positions = positions
+            self._daily_pnl = pnl
+            self._trade_count = count
+            self._trading_day = date.fromisoformat(payload["trading_day"]).isoformat()
+            self._halted = True
+            self._halt_reason = payload["halt_reason"] if payload["halted"] else "Recovery requires review"
+            self._pending_signals.clear()
 
     # ── Properties ────────────────────────────────────────────────────
 
