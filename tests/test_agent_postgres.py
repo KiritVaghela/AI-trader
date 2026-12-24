@@ -35,3 +35,22 @@ def test_audit_restart_multiple_underlyings(engine):
 def test_empty_spread_recovery(engine):
     SpreadLedger(engine).initialize()
     assert SpreadLedger(engine).recover()==[]
+
+def test_spread_blocks_connected_write(engine,monkeypatch):
+    from database.paper_state import PaperStateStore
+    from strategy.defined_risk_spread import Leg
+    from datetime import datetime,date
+    from zoneinfo import ZoneInfo
+    monkeypatch.setenv("OFFLINE_SANDBOX","1")
+    monkeypatch.setenv("CONNECTED_PAPER_ONLY","0")
+    now=datetime(2026,12,23,10,0,tzinfo=ZoneInfo("Asia/Kolkata"))
+    short=Leg("NFO:A","NIFTY",date(2026,12,29),"CE",100,65,20,21,65,65,now)
+    long=Leg("NFO:B","NIFTY",date(2026,12,29),"CE",150,65,9,10,65,65,now)
+    store=PaperStateStore(engine)
+    store.initialize()
+    ledger=SpreadLedger(engine)
+    ledger.initialize()
+    ledger.enter("test",short,long,1,now,3000)
+    assert len(SpreadLedger(engine).recover())==1
+    with pytest.raises(RuntimeError,match="spread exposure"):
+        store.save(0,{})
