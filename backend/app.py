@@ -2040,10 +2040,16 @@ def _tick_monitor_loop():
     Runs only during market hours.
     """
     logger.info("Tick monitor thread started.")
+    kite_provider = None
     while True:
         try:
+            if os.getenv("OFFLINE_SANDBOX") == "1":
+                time.sleep(30)
+                continue
+            kite_mode = os.getenv("MARKET_DATA_PROVIDER", "truedata").strip().lower() == "kite"
             # Only run during ~9:00-15:35 IST
-            now = datetime.now()
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("Asia/Kolkata")) if kite_mode else datetime.now()
             if not (9 <= now.hour < 16):
                 time.sleep(30)
                 continue
@@ -2063,6 +2069,10 @@ def _tick_monitor_loop():
             except Exception:
                 pass
 
+            if kite_mode:
+                from data.live_price import fresh_kite_cache
+                cache = fresh_kite_cache(cache, now)
+
             for pos in open_positions:
                 sym = pos["symbol"]
                 live_price = None
@@ -2073,24 +2083,30 @@ def _tick_monitor_loop():
                     try:
                         ts_age = (datetime.now() - datetime.fromisoformat(ts_str)).total_seconds()
                     except Exception:
-                        ts_age = 0
-                    if ts_age < 120:  # only use if not stale
+                        ts_age = float("inf")
+                    if 0 <= ts_age < 120:  # only use if not stale
                         # Use BID price for exit/SL monitoring — we receive the bid when selling
                         bid = float(cache[sym].get("bid", 0) or 0)
                         ltp = float(cache[sym]["price"])
-                        live_price = bid if bid > 0 else ltp
+                        live_price = (float(cache[sym].get("raw_bid", 0)) or None) if kite_mode else (bid if bid > 0 else ltp)
 
                 # 2. Fallback: fetch last 1-min bar via TrueData REST (rate-limited to once per 60s per symbol)
                 if live_price is None:
                     last_rest = _tick_monitor_rest_ts.get(sym, 0)
                     if time.time() - last_rest >= 60:
+                        _tick_monitor_rest_ts[sym] = time.time()
                         try:
-                            from data.truedata_adapter import TrueDataAdapter as _TDA
-                            _td_fallback = _TDA()
-                            bars = _td_fallback.fetch_last_n_bars(sym, n=1, interval="1min")
-                            if not bars.empty:
-                                live_price = float(bars.iloc[-1]["close"])
-                                _tick_monitor_rest_ts[sym] = time.time()
+                            if kite_mode:
+                                if kite_provider is None:
+                                    from data.market_data_provider import create_market_data_provider
+                                    kite_provider = create_market_data_provider("kite")
+                                live_price = kite_provider.exit_quote(sym)
+                            else:
+                                from data.truedata_adapter import TrueDataAdapter as _TDA
+                                _td_fallback = _TDA()
+                                bars = _td_fallback.fetch_last_n_bars(sym, n=1, interval="1min")
+                                if not bars.empty:
+                                    live_price = float(bars.iloc[-1]["close"])
                         except Exception:
                             pass
 
