@@ -90,3 +90,29 @@ def test_provider_failure(api):
 def test_execution_status(api, action, status):
     api[1].enter_connected_paper.return_value = {"action": action}
     assert post(api).status_code == status
+
+
+def test_exact_underlying_search(api):
+    from datetime import date, timedelta
+    expiry = date.today() + timedelta(days=30)
+    def contract(name, strike, side):
+        return {"name": name, "tradingsymbol": f"{name}TEST{strike}{side}",
+                "expiry": expiry, "strike": strike, "instrument_type": side,
+                "lot_size": 65}
+    rows = [contract("BANKNIFTY", 50000, "CE"),
+            contract("FINNIFTY", 25000, "PE")]
+    rows += [contract("NIFTY", 20000 + 50 * n, "CE") for n in range(120)]
+    api[2].return_value.instruments.return_value = rows
+    response = api[0].get("/api/broker/paper/instruments?q=NIFTY")
+    assert response.status_code == 200
+    result = response.get_json()
+    assert len(result["instruments"]) == 120
+    assert result["truncated"] is False
+    assert {i["underlying"] for i in result["instruments"]} == {"NIFTY"}
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_instrument_search_offline_blocked(api, monkeypatch):
+    monkeypatch.setenv("OFFLINE_SANDBOX", "1")
+    assert api[0].get("/api/broker/paper/instruments?q=NIFTY").status_code == 409
+    api[2].assert_not_called()
