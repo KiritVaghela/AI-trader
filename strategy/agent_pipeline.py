@@ -11,7 +11,9 @@ def select_strategy(underlying,reports,now):
     bias=decision["observed_bias"]
     decision["candidate"]={"BULLISH":"BUY_CALL","BEARISH":"BUY_PUT"}.get(bias,"NO_TRADE")
     if bias=="SIDEWAYS":
-        decision["reason"]="Defined-risk multi-leg selling not supported"
+        decision["reason"]="Sideways bias; defined-risk spread requires explicit opt-in"
+        if os.getenv("ENABLE_AGENT_SPREAD_ENTRY")=="1":
+            decision["candidate"]="CREDIT_SPREAD"
     return decision
 
 def risk_preflight(signal,status,capital,risk_fraction):
@@ -56,6 +58,15 @@ def execute_candidate(provider=None,manager=None,decision=None):
         ts=datetime.fromisoformat(decision["timestamp"])
         if ts.tzinfo is None or not 0<=(now-ts).total_seconds()<=30:
             return blocked("Stale decision")
+        if decision["candidate"]=="CREDIT_SPREAD":
+            if os.getenv("ENABLE_AGENT_SPREAD_ENTRY")!="1":
+                return blocked("Spread entry disabled")
+            from strategy.spread_selection import select
+            pair=select(provider,decision)
+            if pair is None:
+                return blocked("No eligible defined-risk spread")
+            key=f"agent-{now.date()}-{decision['underlying']}-{now.hour:02d}-{now.minute//5:02d}"
+            return manager.enter_spread(*pair,1,key)
         side={"BUY_CALL":"CALL","BUY_PUT":"PUT"}.get(decision["candidate"])
         symbol=decision.get("contract")
         if not side or not symbol or not symbol.startswith("NFO:"):
