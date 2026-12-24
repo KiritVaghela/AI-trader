@@ -5,7 +5,7 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/api/:path*",
-        destination: "http://localhost:5050/api/:path*",
+        destination: `${process.env.BACKEND_API_URL || "http://localhost:5050"}/api/:path*`,
       },
     ];
   },
