@@ -843,6 +843,7 @@ def _scan_kite_observation():
     state["regime"] = "UNKNOWN"
     state["status"] = "idle"
     state["last_price"] = 0
+    state["agent_reports"] = []
     state["agent_report"] = {"action":"NO_TRADE","reason":"Outside session or agent observation disabled","execution_enabled":False}
     if not market_open(now):
         return
@@ -850,12 +851,24 @@ def _scan_kite_observation():
         try:
             from strategy.kite_agents import observe
             from data.market_data_provider import create_market_data_provider
+            from database.agent_audit import AgentAudit
+            audit = AgentAudit()
+            audit.initialize()
             provider = create_market_data_provider("kite")
-            report = observe(provider)
-            if os.getenv("ENABLE_AGENT_PAPER_ENTRY") == "1":
-                from strategy.agent_pipeline import execute_candidate
-                report["paper_execution"] = execute_candidate(provider, order_manager, report)
-            state["agent_report"] = report
+            reports = []
+            names = list(dict.fromkeys(os.getenv("AGENT_UNDERLYINGS","NIFTY").split(",")))
+            for name in names[:5]:
+                report = observe(provider, underlying=name.strip().upper())
+                audit_id = audit.append({"event":"observation","report":report})
+                report.pop("snapshot",None)
+                report["audit_id"] = audit_id
+                if os.getenv("ENABLE_AGENT_PAPER_ENTRY") == "1":
+                    from strategy.agent_pipeline import execute_candidate
+                    report["paper_execution"] = execute_candidate(provider, order_manager, report)
+                    audit.append({"event":"execution","observation_id":audit_id,"result":report["paper_execution"]})
+                reports.append(report)
+            state["agent_report"] = reports[0] if reports else None
+            state["agent_reports"] = reports
         except Exception as exc:
             logger.warning("Agent observation unavailable: %s", type(exc).__name__)
             state["agent_report"] = {"action":"NO_TRADE","reason":"Market evidence unavailable","execution_enabled":False}
@@ -3498,6 +3511,7 @@ def api_connected_paper_status():
                                and os.getenv("ORDER_CONFIRMATION") == "manual")
     result["live_execution_enabled"] = False
     result["agent_report"] = state.get("agent_report") if connected_mode else None
+    result["agent_reports"] = state.get("agent_reports",[]) if connected_mode else []
     return jsonify(result)
 
 
