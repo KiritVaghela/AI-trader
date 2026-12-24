@@ -1,5 +1,10 @@
 # Explicit opt-in: docker compose -f compose.yaml -f compose.paper.yaml up -d
 services:
+  gateway:
+    volumes:
+      - ./docker/nginx.paper.conf:/etc/nginx/conf.d/default.conf:ro
+    secrets:
+      - paper_htpasswd
   db:
     volumes:
       - connected_paper_db_data:/var/lib/postgresql/data
@@ -29,3 +34,7 @@ networks:
 
 volumes:
   connected_paper_db_data:
+
+secrets:
+  paper_htpasswd:
+    file: ${PAPER_HTPASSWD_FILE:-./.paper-htpasswd}
