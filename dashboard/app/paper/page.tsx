@@ -26,7 +26,7 @@ export default function PaperPage() {
   const [fresh, setFresh] = useState(false);
   const [symbol, setSymbol] = useState("");
   const [query, setQuery] = useState("NIFTY");
-  const [spot, setSpot] = useState<{underlying:string; price:number; timestamp:string|null; fresh:boolean}|null>(null);
+  const [spot, setSpot] = useState<{underlying:string; price:number; timestamp:string|null; fresh:boolean; market_open:boolean}|null>(null);
   const [expiry, setExpiry] = useState("");
   const [strike, setStrike] = useState("");
   const [side, setSide] = useState("CE");
@@ -87,7 +87,7 @@ export default function PaperPage() {
       const firstExpiry = result.instruments[0]?.expiry ?? "";
       setExpiry(firstExpiry);
       try {
-        const data = await fetchJSON<{underlying:string; price:number; timestamp:string|null; fresh:boolean}>("/api/broker/paper/spot?underlying="+encodeURIComponent(underlying));
+        const data = await fetchJSON<{underlying:string; price:number; timestamp:string|null; fresh:boolean; market_open:boolean}>("/api/broker/paper/spot?underlying="+encodeURIComponent(underlying));
         setSpot(data);
         const candidates = result.instruments.filter(i=>i.expiry===firstExpiry && i.side===side);
         const nearest = candidates.reduce<Instrument|undefined>((best,i)=>!best || Math.abs(i.strike-data.price)<Math.abs(best.strike-data.price)?i:best,undefined);
@@ -166,7 +166,7 @@ export default function PaperPage() {
         </select>
         {selected && <span className="p-2">Lot size: {selected.lot_size}</span>}
       </div>
-      {spot && spot.underlying===query && <p className="text-slate-300">{spot.underlying} spot: {money(spot.price)} · ATM: {atm ?? "—"} · {spot.fresh ? "Fresh at retrieval" : "Stale / unknown freshness"} · {spot.timestamp ?? "Timestamp unavailable"}</p>}
+      {spot && spot.underlying===query && <p className="text-slate-300">{spot.underlying} spot: {money(spot.price)} · ATM: {atm ?? "—"} · {!spot.market_open ? "Outside configured session — indicative only" : spot.fresh ? "Fresh at retrieval" : "Stale / unknown freshness"} · {spot.timestamp ?? "Timestamp unavailable"}</p>}
       <div className="flex flex-wrap gap-2">
         <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy || loadingQuote} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}/>
         <input aria-label="Lots" className="bg-slate-900 border border-slate-600 p-2 w-24" type="number" min="1" step="1" value={lots} disabled={!!pending || busy || loadingQuote} onChange={e=>{setLots(e.target.value);setPreview(null);}}/>
