@@ -30,6 +30,7 @@ services:
       ENABLE_AGENT_STREAM: "${ENABLE_AGENT_STREAM:-0}"
       ENABLE_AGENT_OBSERVATION: "${ENABLE_AGENT_OBSERVATION:-0}"
       ENABLE_AGENT_PAPER_ENTRY: "${ENABLE_AGENT_PAPER_ENTRY:-0}"
+      ENABLE_AGENT_SPREAD_ENTRY: "${ENABLE_AGENT_SPREAD_ENTRY:-0}"
     volumes:
       - ./config/nse_sessions.json:/app/config/nse_sessions.json:ro
     networks: [offline, market_egress]
