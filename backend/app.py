@@ -3297,6 +3297,56 @@ def api_broker_reconcile():
     return jsonify(order_manager.reconcile())
 
 
+# Discovery cache only; execution preparation still resolves instruments independently.
+from threading import Lock as _PaperMasterLock
+from time import monotonic as _paper_monotonic
+_paper_master_lock = _PaperMasterLock()
+_paper_master_cache = None
+
+def _paper_discovery_master(provider, today):
+    global _paper_master_cache
+    with _paper_master_lock:
+        now = _paper_monotonic()
+        if (_paper_master_cache is None or _paper_master_cache[0] != today
+                or now - _paper_master_cache[1] >= 300):
+            rows = provider.instruments("NFO")
+            _paper_master_cache = (today, _paper_monotonic(), rows)
+        return _paper_master_cache[2]
+
+
+@app.route("/api/broker/paper/spot")
+def api_connected_paper_spot():
+    if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+        return jsonify({"error": "Connected paper required"}), 409
+    underlying = request.args.get("underlying", "").strip().upper()
+    symbols = {"NIFTY": "NSE:NIFTY 50", "BANKNIFTY": "NSE:NIFTY BANK",
+               "FINNIFTY": "NSE:NIFTY FIN SERVICE", "MIDCPNIFTY": "NSE:NIFTY MID SELECT",
+               "NIFTYNXT50": "NSE:NIFTY NEXT 50"}
+    symbol = symbols.get(underlying)
+    if symbol is None:
+        return jsonify({"error": "Unsupported underlying"}), 400
+    try:
+        import math
+        from zoneinfo import ZoneInfo
+        from data.market_data_provider import create_market_data_provider
+        quote = create_market_data_provider("kite").quotes([symbol]).get(symbol, {})
+        price = float(quote.get("last_price", 0))
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("Invalid spot price")
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        stamp = quote.get("timestamp")
+        if isinstance(stamp, datetime):
+            stamp = stamp.replace(tzinfo=now.tzinfo) if stamp.tzinfo is None else stamp.astimezone(now.tzinfo)
+            fresh = 0 <= (now - stamp).total_seconds() <= 30
+        else:
+            stamp, fresh = None, False
+        return jsonify({"underlying": underlying, "price": price,
+                        "timestamp": stamp.isoformat() if stamp else None, "fresh": fresh})
+    except Exception as exc:
+        logger.warning("Spot quote failed: %s", type(exc).__name__)
+        return jsonify({"error": "Spot quote unavailable"}), 503
+
+
 @app.route("/api/broker/paper/instruments")
 def api_connected_paper_instruments():
     if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
@@ -3312,7 +3362,7 @@ def api_connected_paper_instruments():
         rows = [{"symbol": "NFO:" + i["tradingsymbol"], "underlying": i["name"],
                  "expiry": i["expiry"].isoformat(), "strike": i["strike"],
                  "side": i["instrument_type"], "lot_size": int(i["lot_size"])}
-                for i in provider.instruments("NFO")
+                for i in _paper_discovery_master(provider, today)
                 if i["instrument_type"] in ("CE", "PE") and i["expiry"] >= today
                 and (query == i["name"].upper() or query == ("NFO:" + i["tradingsymbol"]).upper())]
         rows.sort(key=lambda i: (i["expiry"], i["underlying"], i["strike"], i["side"]))
