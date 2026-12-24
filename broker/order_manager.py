@@ -389,6 +389,17 @@ class OrderManager:
                 return {"action": "rejected", "reason": "Capital exposure limit"}
             if loss > available * risk or planned_loss + loss > self._daily_pnl - self._max_daily_loss:
                 return {"action": "rejected", "reason": "Planned loss budget exceeded"}
+            # Offline synthetic lifecycle tests have no exchange quote.
+            if os.getenv("OFFLINE_SANDBOX") != "1":
+                try:
+                    stamp = datetime.fromisoformat(signal["quote_timestamp"])
+                    current = datetime.now(ZoneInfo("Asia/Kolkata"))
+                    if stamp.tzinfo is None or not 0 <= (current - stamp).total_seconds() <= 30:
+                        raise ValueError("Stale quote")
+                    if current.weekday() >= 5 or not 555 <= current.hour * 60 + current.minute < 915:
+                        return {"action": "rejected", "reason": "Outside entry window"}
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    return {"action": "rejected", "reason": "Missing or stale execution quote"}
             return self._commit_paper_entry(signal, request_id)
 
     @staticmethod
