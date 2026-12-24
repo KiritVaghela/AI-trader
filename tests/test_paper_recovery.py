@@ -25,6 +25,14 @@ class MemoryStore:
 
 @pytest.fixture
 def setup(monkeypatch, request):
+    import tempfile
+    import json
+    from pathlib import Path
+    calendar_dir = tempfile.TemporaryDirectory()
+    request.addfinalizer(calendar_dir.cleanup)
+    calendar_path = Path(calendar_dir.name) / "sessions.json"
+    calendar_path.write_text(json.dumps({"sessions": {"2026-12-23": {"open":"09:15","entry_cutoff":"15:15","close":"15:30"}}}))
+    monkeypatch.setenv("NSE_SESSION_FILE", str(calendar_path))
     monkeypatch.setenv("OFFLINE_SANDBOX", "1")
     monkeypatch.setenv("TRADE_MODE", "paper")
     monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
