@@ -190,3 +190,68 @@ def test_connected_entry_accepts_fresh_quote_timestamp(setup, monkeypatch):
         dict(signal(), quote_timestamp="2026-12-23T10:59:50+05:30"),
         request_id="fresh")
     assert result["action"] == "executed"
+
+
+@pytest.mark.parametrize("price,reason", [(16,"SL_HIT"),(30,"TARGET_HIT")])
+def test_phase10_automatic_exit(setup,monkeypatch,price,reason):
+    manager,store=setup
+    monkeypatch.setenv("OFFLINE_SANDBOX","0")
+    stamp="2026-12-23T11:00:00+05:30"
+    assert manager.enter_connected_paper(dict(signal(),quote_timestamp=stamp),request_id="auto")["action"]=="executed"
+    manager.check_sl_target("NFO:TESTCE",price,quote_timestamp=stamp)
+    assert not manager.open_positions
+    assert manager.closed_positions[0].exit_reason==reason
+    assert manager.daily_pnl==(price-20)*65
+
+
+def test_phase10_trailing_exit(setup,monkeypatch):
+    manager,store=setup
+    monkeypatch.setenv("OFFLINE_SANDBOX","0")
+    stamp="2026-12-23T11:00:00+05:30"
+    assert manager.enter_connected_paper(dict(signal(),quote_timestamp=stamp),request_id="trail")["action"]=="executed"
+    manager.check_sl_target("NFO:TESTCE",24,quote_timestamp=stamp)
+    assert manager.open_positions[0].sl_price==pytest.approx(22.8)
+    manager.check_sl_target("NFO:TESTCE",22,quote_timestamp=stamp)
+    assert not manager.open_positions
+    assert manager.daily_pnl==130
+
+
+@pytest.mark.parametrize("stamp",[None,"2026-12-23T10:59:29+05:30","2026-12-23T11:00:01+05:30","2026-12-23T11:00:00"])
+def test_phase10_reject_invalid_exit_quote(setup,monkeypatch,stamp):
+    manager,store=setup
+    result=manager.enter_connected_paper(signal(),request_id="exit")
+    monkeypatch.setenv("OFFLINE_SANDBOX","0")
+    assert manager.exit_position(result["order_id"],price=16,quote_timestamp=stamp)["action"]=="rejected"
+    manager.check_sl_target("NFO:TESTCE",16,quote_timestamp=stamp)
+    assert len(manager.open_positions)==1
+    assert manager.daily_pnl==0
+
+
+@pytest.mark.parametrize("hour,minute,closed",[(15,15,True),(15,29,True),(15,30,False)])
+def test_phase10_session_exit(setup,monkeypatch,hour,minute,closed):
+    from datetime import datetime
+    from unittest.mock import patch
+    manager,store=setup
+    assert manager.enter_connected_paper(signal(),request_id="session")["action"]=="executed"
+    monkeypatch.setenv("OFFLINE_SANDBOX","0")
+    with patch("broker.order_manager.datetime",wraps=datetime) as clock:
+        clock.now.side_effect=lambda tz=None:datetime(2026,12,23,hour,minute,tzinfo=tz)
+        stamp=f"2026-12-23T{hour:02d}:{minute:02d}:00+05:30"
+        manager.check_sl_target("NFO:TESTCE",20,quote_timestamp=stamp)
+    assert bool(manager.closed_positions)==closed
+    if closed:
+        assert manager.closed_positions[0].exit_reason=="SESSION_EXIT"
+    else:
+        assert len(manager.open_positions)==1
+
+
+def test_phase10_cost_reporting(setup):
+    from broker.paper_costs import estimate_cost
+    manager,store=setup
+    result=manager.enter_connected_paper(signal(),request_id="cost")
+    assert manager.exit_position(result["order_id"],price=25)["action"]=="executed"
+    row=manager.to_dict()["closed_positions"][0]
+    assert row["pnl"]==325
+    assert row["estimated_cost"]==estimate_cost(20,25,65)
+    assert row["estimated_cost"]>40
+    assert row["estimated_net_pnl"]==round(325-row["estimated_cost"],2)
