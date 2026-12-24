@@ -15,6 +15,8 @@ type Status = {
   max_concurrent: number; trading_day: string;
   open_positions: Position[]; closed_positions: Position[];
 };
+type Instrument = {symbol: string; expiry: string; strike: number; side: string; lot_size: number};
+type Preview = {preview: {symbol: string; quantity: number; lot_size: number; entry_premium: number; sl_price: number; target_price: number}; estimated_cost: number; planned_loss: number};
 type Intent = { key: string; symbol: string; lots: number };
 const money = (n?: number) => n == null ? "—" : n.toFixed(2);
 const storageKey = "connected-paper-pending-entry-v1";
@@ -23,6 +25,10 @@ export default function PaperPage() {
   const [status, setStatus] = useState<Status | null>(null);
   const [fresh, setFresh] = useState(false);
   const [symbol, setSymbol] = useState("");
+  const [query, setQuery] = useState("NIFTY");
+  const [instruments, setInstruments] = useState<Instrument[]>([]);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [loadingQuote, setLoadingQuote] = useState(false);
   const [lots, setLots] = useState("1");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -68,8 +74,27 @@ export default function PaperPage() {
     status.connected && status.persistence_ready && !status.halted;
   const valid = symbol.startsWith("NFO:") && Number.isSafeInteger(Number(lots)) && Number(lots) > 0;
   const control = fresh && status?.connected_paper && !busy;
+  async function search() {
+    setLoadingQuote(true); setInstruments([]); setPreview(null);
+    try {
+      const result = await fetchJSON<{instruments: Instrument[]; truncated: boolean}>("/api/broker/paper/instruments?q=" + encodeURIComponent(query.trim()));
+      setInstruments(result.instruments);
+      setMessage(result.truncated ? "First 100 matches. Refine search for more specific contracts." : result.instruments.length + " contracts found.");
+    } catch { setMessage("Instrument search unavailable."); }
+    finally { setLoadingQuote(false); }
+  }
+  async function previewOrder() {
+    setLoadingQuote(true); setPreview(null);
+    try {
+      const response = await fetch("/api/broker/paper/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({symbol,lots:Number(lots)})});
+      const result = await response.json();
+      if (!response.ok) {setMessage(result.error || "Preview unavailable"); return;}
+      setPreview(result as Preview);
+    } catch { setMessage("Quote preview unavailable."); }
+    finally { setLoadingQuote(false); }
+  }
   function enter() {
-    if (!ready || !valid || busy || pending) return;
+    if (!ready || !valid || busy || pending || loadingQuote || !preview) return;
     if (!window.confirm("Submit simulated BUY? No real broker order will be sent.")) return;
     const intent = {key: crypto.randomUUID(), symbol: symbol.trim(), lots: Number(lots)};
     try { localStorage.setItem(storageKey, JSON.stringify(intent)); }
@@ -94,13 +119,28 @@ export default function PaperPage() {
     </section>
     <section className="border border-slate-700 rounded p-4 space-y-3">
       <h2 className="font-semibold">Manual paper BUY</h2>
-      <p className="text-slate-400">Use an exact NFO instrument-master symbol. Quantity, price and risk are validated by the server.</p>
+      <p className="text-slate-400">Search active options or enter an exact NFO symbol. Preview is indicative; the server revalidates the quote and risk on entry.</p>
       <div className="flex flex-wrap gap-2">
-        <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy} onChange={e=>setSymbol(e.target.value)}/>
-        <input aria-label="Lots" className="bg-slate-900 border border-slate-600 p-2 w-24" type="number" min="1" step="1" value={lots} disabled={!!pending || busy} onChange={e=>setLots(e.target.value)}/>
-        <button className={btn} disabled={!ready || !valid || busy || !!pending} onClick={enter}>Paper BUY</button>
+        <input aria-label="Instrument search" className="bg-slate-900 border border-slate-600 p-2" value={query} onChange={e=>setQuery(e.target.value)} disabled={loadingQuote || !!pending || busy}/>
+        <button className={btn} disabled={!control || loadingQuote || !!pending || query.trim().length<3} onClick={()=>void search()}>Search options</button>
+        <select aria-label="Select option" className="bg-slate-900 border border-slate-600 p-2 max-w-full" value={instruments.some(i=>i.symbol===symbol)?symbol:""} disabled={loadingQuote || !!pending || busy} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}>
+          <option value="">Select contract</option>
+          {instruments.map(i=><option key={i.symbol} value={i.symbol}>{i.symbol} | {i.expiry} | {i.strike} {i.side} | Lot {i.lot_size}</option>)}
+        </select>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy || loadingQuote} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}/>
+        <input aria-label="Lots" className="bg-slate-900 border border-slate-600 p-2 w-24" type="number" min="1" step="1" value={lots} disabled={!!pending || busy || loadingQuote} onChange={e=>{setLots(e.target.value);setPreview(null);}}/>
+        <button className={btn} disabled={!control || !valid || loadingQuote || !!pending} onClick={()=>void previewOrder()}>Preview quote</button>
+        <button className={btn} disabled={!ready || !valid || busy || !!pending || loadingQuote || !preview} onClick={enter}>Paper BUY</button>
         {pending && <button className={btn} disabled={!control || !status?.entry_enabled} onClick={()=>void command("/api/broker/paper/enter",{symbol:pending.symbol,lots:pending.lots},pending)}>Retry same request</button>}
       </div>
+      {preview && <div className="border border-slate-700 p-3 rounded">
+        <p>Indicative quote — not a guaranteed fill</p>
+        <p>Lot size: {preview.preview.lot_size} · Quantity: {preview.preview.quantity}</p>
+        <p>Ask: ₹{money(preview.preview.entry_premium)} · SL: ₹{money(preview.preview.sl_price)} · Target: ₹{money(preview.preview.target_price)}</p>
+        <p>Capital: ₹{money(preview.estimated_cost)} · Planned loss: ₹{money(preview.planned_loss)} (before charges; actual loss may exceed stop)</p>
+      </div>}
       {pending && <p className="text-amber-400">Pending request: {pending.key}. A retry can execute if the original request never committed.</p>}
       <div className="flex flex-wrap gap-2">
         <button className={btn} disabled={!control} onClick={()=>{if(window.confirm("Halt paper trading and request exits?")) void command("/api/broker/kill",{});}}>Kill switch</button>
