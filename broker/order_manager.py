@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, date
 from typing import Optional
 from zoneinfo import ZoneInfo
-from broker.session_calendar import entry_open, exit_due
+from broker.session_calendar import entry_open, exit_due, market_open
 
 from broker.base_adapter import (
     BrokerAdapter,
@@ -583,7 +583,18 @@ class OrderManager:
 
     # ── Exit ──────────────────────────────────────────────────────────
 
-    def exit_position(self, order_id: str, price: float = 0, reason: str = "MANUAL") -> dict:
+    @staticmethod
+    def _connected_quote_valid(stamp):
+        if os.getenv("CONNECTED_PAPER_ONLY") != "1" or os.getenv("OFFLINE_SANDBOX") == "1":
+            return True
+        try:
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            ts = datetime.fromisoformat(stamp)
+            return ts.tzinfo is not None and market_open(now) and 0 <= (now-ts).total_seconds() <= 30
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    def exit_position(self, order_id: str, price: float = 0, reason: str = "MANUAL", quote_timestamp=None) -> dict:
         """Exit a specific position by its order_id."""
         with self._lock:
             if self._persistence_failed:
@@ -595,6 +606,8 @@ class OrderManager:
             if os.getenv("CONNECTED_PAPER_ONLY") == "1":
                 if self._store is None:
                     return {"action": "rejected", "reason": "Persistent state unavailable"}
+                if not self._connected_quote_valid(quote_timestamp):
+                    return {"action": "rejected", "reason": "Fresh in-session exit bid required"}
                 return self._commit_paper_exit(pos, price, reason)
 
             resp = self._adapter.sell(
@@ -651,27 +664,29 @@ class OrderManager:
                     logger.debug(f"SL updated: {pos.symbol} ₹{old_sl:.2f} → ₹{new_sl:.2f}")
                 break
 
-    def check_sl_target(self, symbol: str, current_price: float):
+    def check_sl_target(self, symbol: str, current_price: float, quote_timestamp=None):
         """Check if any open position has hit SL or target. Called by tick monitor."""
         if not math.isfinite(current_price) or current_price <= 0:
             return
         with self._lock:
+            if not self._connected_quote_valid(quote_timestamp):
+                return
             for pos in self._positions:
                 if pos.symbol != symbol or pos.status != "OPEN":
                     continue
                 pos.current_price = current_price
-                pos.quote_time = datetime.now()
+                pos.quote_time = datetime.fromisoformat(quote_timestamp) if quote_timestamp else datetime.now()
                 pos.peak_price = max(pos.peak_price, current_price)
                 pos.pnl = (current_price - pos.entry_price) * pos.quantity
 
                 if self._emergency:
-                    self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH")
+                    self.exit_position(pos.order_id, price=current_price, reason="KILL_SWITCH", quote_timestamp=quote_timestamp)
                 elif os.getenv("CONNECTED_PAPER_ONLY") == "1" and exit_due(datetime.now(ZoneInfo("Asia/Kolkata"))):
-                    self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT")
+                    self.exit_position(pos.order_id, price=current_price, reason="SESSION_EXIT", quote_timestamp=quote_timestamp)
                 elif current_price <= pos.sl_price:
-                    self.exit_position(pos.order_id, price=current_price, reason="SL_HIT")
+                    self.exit_position(pos.order_id, price=current_price, reason="SL_HIT", quote_timestamp=quote_timestamp)
                 elif current_price >= pos.target_price:
-                    self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT")
+                    self.exit_position(pos.order_id, price=current_price, reason="TARGET_HIT", quote_timestamp=quote_timestamp)
                 elif pos.peak_price >= pos.entry_price * 1.10:
                     pos.sl_price = max(pos.sl_price, round(pos.peak_price * 0.95, 2))
                 if pos in self._positions and pos.status == "OPEN":
@@ -818,6 +833,8 @@ class OrderManager:
                     "sl_price": p.sl_price,
                     "target_price": p.target_price,
                     "current_price": p.current_price,
+                    "quote_time": p.quote_time.isoformat() if p.quote_time else None,
+                    "peak_price": p.peak_price,
                     "pnl": round(p.pnl, 2),
                     "final_score": p.final_score,
                 }
