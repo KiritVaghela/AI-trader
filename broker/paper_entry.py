@@ -52,4 +52,5 @@ def prepare_entry(provider, symbol, lots, capital, risk_fraction, now=None):
         raise ValueError("Capital or planned stop-loss budget exceeded")
     return {"symbol": key, "direction": "CALL" if instrument["instrument_type"] == "CE" else "PUT",
             "strategy": "MANUAL", "quantity": quantity, "lot_size": lot_size,
-            "entry_premium": ask, "sl_price": sl, "target_price": target}
+            "entry_premium": ask, "sl_price": sl, "target_price": target,
+            "quote_timestamp": stamp.isoformat()}
