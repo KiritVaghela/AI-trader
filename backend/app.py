@@ -3305,8 +3305,31 @@ def api_connected_paper_enter():
     request_id = request.headers.get("Idempotency-Key", "")
     if not 1 <= len(request_id) <= 128 or not request_id.isascii() or not request_id.isprintable() or request_id.strip() != request_id:
         return jsonify({"error": "Valid Idempotency-Key header required"}), 400
-    # Keep execution disabled until transactional fills and recovery are validated.
-    return jsonify({"error": "Paper entry pending position lifecycle validation"}), 409
+    if os.getenv("TRADE_MODE") != "paper" or os.getenv("ORDER_CONFIRMATION") != "manual":
+        return jsonify({"error": "Manual paper execution required"}), 409
+    if os.getenv("ENABLE_CONNECTED_PAPER_ENTRY") != "1":
+        return jsonify({"error": "Connected paper entry not enabled"}), 409
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {"symbol", "lots"}:
+        return jsonify({"error": "Provide symbol and lots only"}), 400
+    symbol, lots = body["symbol"], body["lots"]
+    if not isinstance(symbol, str) or not symbol.startswith("NFO:") or not 5 <= len(symbol) <= 80 or type(lots) is not int or lots <= 0:
+        return jsonify({"error": "Valid NFO option symbol and positive integer lots required"}), 400
+    try:
+        from broker.paper_entry import prepare_entry
+        from data.market_data_provider import create_market_data_provider
+        provider = create_market_data_provider("kite")
+        signal = prepare_entry(provider, symbol, lots,
+                               float(os.getenv("INITIAL_CAPITAL", "50000")),
+                               float(os.getenv("RISK_PER_TRADE", "0.01")))
+        result = order_manager.enter_connected_paper(signal, request_id=request_id)
+    except ValueError:
+        return jsonify({"error": "Instrument, quote or risk validation failed"}), 422
+    except Exception as exc:
+        logger.error("Connected paper entry failed: %s", type(exc).__name__)
+        return jsonify({"error": "Paper entry outcome unavailable; reconcile before retry"}), 503
+    status = {"executed": 201, "duplicate": 200, "rejected": 409, "uncertain": 503}
+    return jsonify(result), status.get(result.get("action"), 503)
 
 
 @app.route("/api/broker/confirm", methods=["POST"])
