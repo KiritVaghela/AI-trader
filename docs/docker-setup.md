@@ -190,3 +190,11 @@ Never use down -v or prune volumes to troubleshoot unless intentional data delet
 ## 12. Outstanding validation and limitations
 
 Duplicate collector launches were observed at startup, followed by a defunct Python child process. Offline collector disabling, subprocess lifecycle fixes, server-side paper-only enforcement and paper isolation tests remain pending. The LIVE control is visible but must not be used in this sandbox. Real market data, trained models, backtests, actual paper order lifecycle, outbound network blocking and load performance have not been verified. Existing history log reported 11 closed test trades; provenance not established. Flask development server is local-only. Image tags are mutable and transitive dependencies are not fully locked; the observed versions are evidence, not reproducibility guarantees. PR #1 remains open pending remaining validation.
+
+## 13. Expanded Docker configuration (pending validation)
+
+Use .env.docker for Docker and .env for native execution. See .env.docker.example for supported settings. Keep the existing database password; do not overwrite the environment file. Trading parameters and log level are passed through Compose. Model and log directories are fixed to persistent mount paths; individual model paths can be overridden. MAX_DAILY_LOSS is a signed INR threshold (default -5000), not 0.05. Existing native configurations using a positive value must be corrected before startup.
+
+KITE_* and TRUEDATA_* are reserved placeholders only; Compose deliberately passes empty credentials, including ZERODHA_* execution credentials. The existing collector uses TrueData, not Kite. Connected paper mode requires a separate data adapter, token generation and storage, restricted egress, and tests proving no broker order calls. Do not populate credentials yet. TRADE_MODE and ORDER_CONFIRMATION remain fixed to paper/manual in Compose. OFFLINE_SANDBOX disables automatic collector startup and rejects non-paper OrderManager initialization. Docker init handles orphaned children; this does not resolve all collector lifecycle races in connected mode.
+
+After updating configuration, rebuild backend and recreate it using docker compose --env-file .env.docker up -d --build backend. Run the smoke tests. These changes have not yet been validated on the Mac.
