@@ -26,6 +26,9 @@ export default function PaperPage() {
   const [fresh, setFresh] = useState(false);
   const [symbol, setSymbol] = useState("");
   const [query, setQuery] = useState("NIFTY");
+  const [expiry, setExpiry] = useState("");
+  const [strike, setStrike] = useState("");
+  const [side, setSide] = useState("CE");
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loadingQuote, setLoadingQuote] = useState(false);
@@ -75,10 +78,11 @@ export default function PaperPage() {
   const valid = symbol.startsWith("NFO:") && Number.isSafeInteger(Number(lots)) && Number(lots) > 0;
   const control = fresh && status?.connected_paper && !busy;
   async function search() {
-    setLoadingQuote(true); setInstruments([]); setPreview(null);
+    setLoadingQuote(true); setInstruments([]); setPreview(null); setSymbol(""); setExpiry(""); setStrike("");
     try {
       const result = await fetchJSON<{instruments: Instrument[]; truncated: boolean}>("/api/broker/paper/instruments?q=" + encodeURIComponent(query.trim()));
       setInstruments(result.instruments);
+      setExpiry(result.instruments[0]?.expiry ?? "");
       setMessage(result.truncated ? "First 100 matches. Refine search for more specific contracts." : result.instruments.length + " contracts found.");
     } catch { setMessage("Instrument search unavailable."); }
     finally { setLoadingQuote(false); }
@@ -92,6 +96,13 @@ export default function PaperPage() {
       setPreview(result as Preview);
     } catch { setMessage("Quote preview unavailable."); }
     finally { setLoadingQuote(false); }
+  }
+  const expiries = [...new Set(instruments.map(i=>i.expiry))].sort();
+  const strikes = [...new Set(instruments.filter(i=>i.expiry===expiry && i.side===side).map(i=>i.strike))].sort((a,b)=>a-b);
+  const selected = instruments.find(i=>i.symbol===symbol);
+  function selectContract(e: string, s: string, t: string) {
+    setExpiry(e); setStrike(s); setSide(t); setPreview(null);
+    setSymbol(instruments.find(i=>i.expiry===e && String(i.strike)===s && i.side===t)?.symbol ?? "");
   }
   function enter() {
     if (!ready || !valid || busy || pending || loadingQuote || !preview) return;
@@ -121,12 +132,20 @@ export default function PaperPage() {
       <h2 className="font-semibold">Manual paper BUY</h2>
       <p className="text-slate-400">Search active options or enter an exact NFO symbol. Preview is indicative; the server revalidates the quote and risk on entry.</p>
       <div className="flex flex-wrap gap-2">
-        <input aria-label="Instrument search" className="bg-slate-900 border border-slate-600 p-2" value={query} onChange={e=>setQuery(e.target.value)} disabled={loadingQuote || !!pending || busy}/>
-        <button className={btn} disabled={!control || loadingQuote || !!pending || query.trim().length<3} onClick={()=>void search()}>Search options</button>
-        <select aria-label="Select option" className="bg-slate-900 border border-slate-600 p-2 max-w-full" value={instruments.some(i=>i.symbol===symbol)?symbol:""} disabled={loadingQuote || !!pending || busy} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}>
-          <option value="">Select contract</option>
-          {instruments.map(i=><option key={i.symbol} value={i.symbol}>{i.symbol} | {i.expiry} | {i.strike} {i.side} | Lot {i.lot_size}</option>)}
+        <select aria-label="Underlying" className="bg-slate-900 border border-slate-600 p-2" value={query} disabled={loadingQuote || !!pending || busy} onChange={e=>{setQuery(e.target.value);setInstruments([]);setExpiry("");setStrike("");setSymbol("");setPreview(null);}}>
+          {["NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50"].map(n=><option key={n}>{n}</option>)}
         </select>
+        <button className={btn} disabled={!control || loadingQuote || !!pending} onClick={()=>void search()}>Load contracts</button>
+        <select aria-label="Expiry" className="bg-slate-900 border border-slate-600 p-2" value={expiry} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(e.target.value,"",side)}>
+          <option value="">Select expiry</option>{expiries.map(e=><option key={e}>{e}</option>)}
+        </select>
+        <select aria-label="Option type" className="bg-slate-900 border border-slate-600 p-2" value={side} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,strike,e.target.value)}>
+          <option value="CE">CE — Call</option><option value="PE">PE — Put</option>
+        </select>
+        <select aria-label="Strike" className="bg-slate-900 border border-slate-600 p-2" value={strike} disabled={!control || loadingQuote || !!pending} onChange={e=>selectContract(expiry,e.target.value,side)}>
+          <option value="">Select strike</option>{strikes.map(s=><option key={s} value={s}>{s}</option>)}
+        </select>
+        {selected && <span className="p-2">Lot size: {selected.lot_size}</span>}
       </div>
       <div className="flex flex-wrap gap-2">
         <input aria-label="NFO symbol" className="bg-slate-900 border border-slate-600 p-2" placeholder="NFO:tradingsymbol" value={symbol} disabled={!!pending || busy || loadingQuote} onChange={e=>{setSymbol(e.target.value);setPreview(null);}}/>
