@@ -335,9 +335,13 @@ class OrderManager:
         with self._lock:
             if self._mode != "paper" or os.getenv("CONNECTED_PAPER_ONLY") != "1":
                 return {"action": "rejected", "reason": "Connected paper required"}
+            if request_id is None:
+                return {"action": "rejected", "reason": "Request ID required"}
             if request_id is not None:
                 if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
                     return {"action": "rejected", "reason": "Invalid request ID"}
+                if self._persistence_failed:
+                    return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
                 if request_id in self._entry_requests:
                     return {"action": "duplicate", "order_id": self._entry_requests[request_id]}
             if self._store is None or self._persistence_failed:
@@ -451,7 +455,7 @@ class OrderManager:
             if request_id is not None:
                 self._entry_requests[request_id] = resp.order_id
             if not self._persist():
-                return {"action": "uncertain", "reason": "Simulated fill not durably recorded", "order_id": resp.order_id}
+                return {"action": "uncertain", "reason": "Simulated fill not durably recorded; do not retry until reconciled", "order_id": resp.order_id}
 
             logger.info(
                 f"ENTRY: {signal.get('direction')} {symbol} ×{quantity} @ ₹{fill_price:.2f} "
@@ -474,6 +478,8 @@ class OrderManager:
     def exit_position(self, order_id: str, price: float = 0, reason: str = "MANUAL") -> dict:
         """Exit a specific position by its order_id."""
         with self._lock:
+            if self._persistence_failed:
+                return {"action": "uncertain", "reason": "Persistent state requires reconciliation"}
             pos = next((p for p in self._positions if p.order_id == order_id and p.status == "OPEN"), None)
             if not pos:
                 return {"action": "rejected", "reason": f"No open position with ID {order_id}"}
