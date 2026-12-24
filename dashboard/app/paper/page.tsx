@@ -139,6 +139,11 @@ export default function PaperPage() {
       <p>{!fresh ? "Status unavailable / stale" : status?.connected_paper ? "Connected paper deployment" : "Offline / simulation deployment"}</p>
       {status?.halted && <p className="text-amber-400">HALTED: {status.halt_reason}</p>}
     </header>
+    <section className="border border-slate-700 rounded p-4 space-y-2">
+      <h2 className="font-semibold">Agentic trading — development status</h2>
+      <p>Observation pipeline only. Autonomous entry is locked.</p>
+      <p className="text-slate-400">Live agent reports are not connected to this dashboard yet. Existing paper position monitoring remains active.</p>
+    </section>
     <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {[
         ["Daily realized P&L (gross)", money(status?.daily_pnl)],
