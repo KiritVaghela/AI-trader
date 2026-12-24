@@ -9,6 +9,7 @@ def api(monkeypatch):
     monkeypatch.setenv("ORDER_CONFIRMATION", "manual")
     monkeypatch.setenv("OFFLINE_SANDBOX", "1")
     from backend import app as backend
+    monkeypatch.setattr(backend, "_paper_master_cache", None)
     monkeypatch.setenv("OFFLINE_SANDBOX", "0")
     monkeypatch.setenv("CONNECTED_PAPER_ONLY", "1")
     monkeypatch.setenv("ENABLE_CONNECTED_PAPER_ENTRY", "1")
@@ -146,3 +147,27 @@ def test_preview_hides_unrecognized_exception_details(api):
     response = api[0].post("/api/broker/paper/preview", json={"symbol":"NFO:TESTCE","lots":1})
     assert response.status_code == 422
     assert response.get_json()["error"] == "Instrument, quote or risk validation failed"
+
+
+def test_spot_quote(api):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    api[2].return_value.quotes.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25263.65, "timestamp": datetime.now(ZoneInfo("Asia/Kolkata"))}}
+    response = api[0].get("/api/broker/paper/spot?underlying=NIFTY")
+    assert response.status_code == 200
+    assert response.get_json()["price"] == 25263.65
+    assert response.get_json()["fresh"] is True
+    api[1].enter_connected_paper.assert_not_called()
+
+
+def test_unknown_spot_underlying(api):
+    assert api[0].get("/api/broker/paper/spot?underlying=UNKNOWN").status_code == 400
+    api[2].assert_not_called()
+
+
+def test_discovery_master_cache(api):
+    api[2].return_value.instruments.return_value = []
+    for underlying in ("NIFTY", "BANKNIFTY"):
+        assert api[0].get("/api/broker/paper/instruments?q=" + underlying).status_code == 200
+    api[2].return_value.instruments.assert_called_once_with("NFO")
