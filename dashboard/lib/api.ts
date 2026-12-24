@@ -1,4 +1,5 @@
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5050";
+// Browser API and SSE traffic must remain on the authenticated dashboard origin.
+export const API_BASE = "";
 
 export const SSE_STREAM_URL = `${API_BASE}/api/stream`;
 
