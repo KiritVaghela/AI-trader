@@ -1,18 +1,4 @@
-"""
-Broker Adapter (Zerodha Kite Connect)
-─────────────────────────────────────
-Handles all communication with the Zerodha Kite API.
-
-Order types supported:
-  - Market order (entry)
-  - SL-M order  (exchange-managed stop loss)
-  - Limit order  (target exit)
-  - Cancel order
-
-From the docs (§15):
-  Stop loss should be exchange-managed.
-"""
-
+"""Legacy read-only Kite adapter. All former write methods fail closed."""
 from typing import Optional
 
 from config.settings import KITE_API_KEY, KITE_ACCESS_TOKEN
@@ -61,40 +47,7 @@ class BrokerAdapter:
         exchange: str = "NFO",
         product: str = "MIS",
     ) -> Optional[str]:
-        """
-        Place an entry order. Returns the Kite order ID.
-
-        Args:
-            symbol: trading symbol (e.g. "NIFTY2540322500CE")
-            qty: quantity
-            side: "BUY" or "SELL"
-            order_type: "MARKET" or "LIMIT"
-            price: limit price (only for LIMIT orders)
-            exchange: "NFO" for F&O
-            product: "MIS" for intraday
-        """
-        kite = self._get_kite()
-
-        params = {
-            "tradingsymbol": symbol,
-            "exchange": exchange,
-            "transaction_type": side,
-            "quantity": qty,
-            "order_type": order_type,
-            "product": product,
-            "variety": "regular",
-        }
-
-        if order_type == "LIMIT" and price > 0:
-            params["price"] = price
-
-        try:
-            order_id = kite.place_order(**params)
-            logger.info(f"Order placed: {symbol} {side} qty={qty} → {order_id}")
-            return str(order_id)
-        except Exception as e:
-            logger.error(f"Order failed: {symbol} {side} qty={qty} – {e}")
-            raise
+        raise RuntimeError("Legacy Kite writes disabled. Use the isolated production worker.")
 
     # ── Stop Loss Order (Exchange-Managed SL-M) ──────────────────────────────
 
@@ -107,28 +60,7 @@ class BrokerAdapter:
         exchange: str = "NFO",
         product: str = "MIS",
     ) -> Optional[str]:
-        """
-        Place a stop-loss market (SL-M) order.
-        This is exchange-managed – executes automatically when trigger is hit.
-        """
-        kite = self._get_kite()
-
-        try:
-            order_id = kite.place_order(
-                tradingsymbol=symbol,
-                exchange=exchange,
-                transaction_type=side,
-                quantity=qty,
-                order_type="SL-M",
-                trigger_price=trigger_price,
-                product=product,
-                variety="regular",
-            )
-            logger.info(f"SL order placed: {symbol} trigger={trigger_price} → {order_id}")
-            return str(order_id)
-        except Exception as e:
-            logger.error(f"SL order failed: {symbol} trigger={trigger_price} – {e}")
-            raise
+        raise RuntimeError("Legacy Kite writes disabled. Use the isolated production worker.")
 
     # ── Target Order (Limit) ──────────────────────────────────────────────────
 
@@ -141,29 +73,12 @@ class BrokerAdapter:
         exchange: str = "NFO",
         product: str = "MIS",
     ) -> Optional[str]:
-        """Place a limit order as target exit."""
-        return self.place_order(
-            symbol=symbol,
-            qty=qty,
-            side=side,
-            order_type="LIMIT",
-            price=price,
-            exchange=exchange,
-            product=product,
-        )
+        raise RuntimeError("Legacy Kite writes disabled. Use the isolated production worker.")
 
     # ── Cancel Order ──────────────────────────────────────────────────────────
 
     def cancel_order(self, order_id: str, variety: str = "regular") -> bool:
-        """Cancel an open order by its Kite order ID."""
-        kite = self._get_kite()
-        try:
-            kite.cancel_order(variety=variety, order_id=order_id)
-            logger.info(f"Order cancelled: {order_id}")
-            return True
-        except Exception as e:
-            logger.error(f"Cancel failed: {order_id} – {e}")
-            return False
+        raise RuntimeError("Legacy Kite writes disabled. Use the isolated production worker.")
 
     # ── Order Status ──────────────────────────────────────────────────────────
 
