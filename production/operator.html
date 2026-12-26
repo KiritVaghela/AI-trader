@@ -1,0 +1,49 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kite · Live operations</title>
+<style>
+body{background:#091523;color:#e1ecf4;font:16px system-ui;max-width:980px;margin:5vh auto;padding:1rem}
+h1{letter-spacing:-1px} section,pre{border:1px solid #304563;border-radius:12px;padding:1rem;background:#112338}
+input,button{font:inherit;padding:.7rem;border-radius:6px;border:0;margin:.25rem} button{cursor:pointer;background:#80e4ce}
+#kill{background:#ff826f} button:disabled{opacity:.45}strong{color:#ffd08a}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<h1>Kite / Live operations</h1>
+<p>Real account · NIFTY · MIS</p>
+<form><input type="password" required placeholder="Operator token" aria-label="Operator token"><button>Connect</button></form>
+<p role="status" id="message">Disconnected</p>
+<section hidden>
+<strong id="mode"></strong><p id="risk"></p>
+<button id="exit">Exit group</button><button id="kill">Halt &amp; exit</button>
+<p>Requests require broker confirmation. Check Kite if updates stop or exposure remains.</p>
+<h2>Exposure and fills</h2><pre id="active"></pre>
+<h2>Last agent proposal</h2><pre id="proposal"></pre>
+<h2>Closed groups</h2><pre id="history"></pre>
+</section>
+<script>
+const el=s=>document.querySelector(s), show=(s,v)=>el(s).textContent=v
+let token='', group='', timer
+async function api(path,method='GET'){
+ const r=await fetch('/'+path,{method,headers:{Authorization:'Bearer '+token,Group:group},signal:AbortSignal.timeout(10000)})
+ if(!r.ok)throw Error(r.status)
+ return r.json()
+}
+async function refresh(){
+ clearTimeout(timer)
+ try{
+ const s=await api('state'), g=s.groups.find(x=>!x.closed)
+ group=g?.id||''
+ el('section').hidden=false
+ el('#exit').disabled=!g
+ show('#message',s.account+' · Last broker check '+(s.checked||'pending')+' · Preflight '+(s.preflight||'pending')+' · Worker age '+s.worker_age+'s')
+ show('#mode',(s.worker_age>45?'STALE · ':'')+(s.halt||'No halt')+' '+(s.last_error||'')+' · '+(s.authorized_day?(s.agent?'Agent':'Exit only')+' approval '+s.authorized_day:'Read only'))
+ show('#risk','Daily gross less reserves ₹'+(s.daily_reserved_net??'—')+' · Attempts '+(s.attempts??0)+'/3 · '+JSON.stringify(s.limits))
+ for(const [key,value] of Object.entries({active:g||'No recorded group',proposal:s.proposal,history:s.groups.filter(x=>x.closed).reverse()}))show('#'+key,JSON.stringify(value,null,2))
+ }catch{show('#message','STALE · Connection or authentication failed. Verify exposure in Kite.');el('#exit').disabled=true}
+ timer=setTimeout(refresh,3000)
+}
+el('form').onsubmit=e=>{e.preventDefault();token=el('input').value;el('input').value='';refresh()}
+for(const action of ['kill','exit'])el('#'+action).onclick=async()=>{
+ if(!confirm(action+' on the real account?'))return
+ try{await api(action,'POST');await refresh()}catch{alert('Request unconfirmed. Verify in Kite.')}
+}
+</script></html>
